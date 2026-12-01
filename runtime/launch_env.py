@@ -10,7 +10,7 @@ ComfyUI's cuda_malloc.py adds its own "backend:cudaMallocAsync" entry on every
 start, APPENDED (",backend:cudaMallocAsync") when the variable already exists.
 The node snapshots os.environ from inside ComfyUI (after that append) into
 comcon_supervisor.json, and the supervisor relaunches the child with it, so
-without this rule the value grew by one copy per relaunch (W1 2026-11-13: the
+without this rule the value grew by one copy per relaunch (seen on Windows: the
 third copy crashed torch.cuda in a custom node's import, ACCESS_VIOLATION).
 
 A launch environment therefore never carries ComfyUI's own entry; ComfyUI adds

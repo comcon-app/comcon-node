@@ -75,7 +75,7 @@ def _inject_png_text_chunks(filepath: str, chunks: dict) -> None:
     # NODE-2376: only ever patch a real PNG. The injector used to rewrite
     # whatever it read, so a read that landed while another writer had just
     # truncated the file (two runs of one job after a reconnect) wrote the
-    # chunks alone -- an image destroyed on the user's disk (FIRST-DAY-AUDIT-2).
+    # chunks alone -- an image destroyed on the user's disk.
     if png_data[:8] != _PNG_SIGNATURE or png_data[12:16] != b"IHDR":
         diag.warning(
             "[Comcon] %s is not a complete PNG (%d bytes); metadata not embedded, file left as is",
@@ -246,6 +246,6 @@ def _embed_metadata_in_outputs(
             _inject_png_text_chunks(filepath, chunks)
             diag.debug("[Comcon] Embedded metadata in %s", filename)
         except Exception as exc:
-            # NODE-FIRST-JOB-METADATA-001: a miss is visible (it was DEBUG, unseen on W1).
+            # A miss is visible (it was DEBUG, so nobody saw it).
             diag.warning("[Comcon] PNG metadata not embedded in %s (job %s): %s: %s",
                          filename, job_id, type(exc).__name__, exc)

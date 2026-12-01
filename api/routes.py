@@ -43,6 +43,12 @@ from urllib.parse import urlsplit
 # urllib blocking calls never touch the aiohttp event loop directly.
 # ---------------------------------------------------------------------------
 
+# One text for every refusal: the server does not say whether the password was wrong or
+# the email is not verified yet, so this tells nobody whether an account exists.
+SIGN_IN_REFUSED_MESSAGE = (
+    "Incorrect email or password. Just signed up? Open the link in your email first, then sign in.")
+
+
 def _urlopen_json_with_dns_retry(req: "urllib.request.Request", timeout: int) -> dict:
     """urlopen(req) -> parsed JSON dict, retrying ONCE on a transient DNS failure.
 
@@ -1254,7 +1260,7 @@ def register_routes():
         except Exception:
             diag.exception("[Comcon] boot-autostart status failed")
             return {"enabled": False, "installed": False, "mechanism": None,
-                    "will_start_after_reboot": False, "reason": "error"}
+                    "will_start_after_reboot": False, "starts_at": None, "reason": "error"}
 
     def _reconcile_boot_hook() -> None:
         try:
@@ -1529,7 +1535,7 @@ def register_routes():
 
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
-                return _aio_web.json_response({"error": "Incorrect email or password"}, status=401)
+                return _aio_web.json_response({"error": SIGN_IN_REFUSED_MESSAGE}, status=401)
             elif exc.code == 404:
                 return _aio_web.json_response({"error": "Server not found — check connection"}, status=404)
             elif exc.code >= 500:

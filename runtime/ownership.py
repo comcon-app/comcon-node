@@ -1,10 +1,8 @@
 """THE owner of "a ComfyUI is starting or running on this install" (comcon-node 2.3.63).
 
-W1-REBOOT-RACE-001 (founder P1, 2026-11-05): "make sure the fix is SSOT and not a
-patch". That fact used to be re-guessed by ~9 deciders from 4 proxies (port, pid
+There is ONE answer to that question. The fact used to be re-guessed by ~9 deciders from 4 proxies (port, pid
 file, record + 300 s grace, WS) and was born only at custom-node import, 1-3 min
-into a launch on W1. History + map: v3-shared/sentry-tools/LAUNCH-HISTORY.md and
-LAUNCH-SSOT-DESIGN.md.
+into a launch on a slow machine.
 
 THE MASTER: a lease, comcon_comfyui_<port>.lock in the Comcon data dir, an OS lock
 HELD BY THE COMFYUI PROCESS ITSELF for its whole life (Windows msvcrt.locking on a
@@ -402,7 +400,7 @@ def launch_context(argv=None) -> str:
 
 
 def _no_second_browser_tab(modules=None) -> bool:
-    """W1-TAKEOVER-DUP-TAB-001 (2.3.64): a take-over restart keeps the browser tab the
+    """2.3.64: a take-over restart keeps the browser tab the
     old ComfyUI opened (it reconnects by itself), so this ComfyUI does not open another.
     ComfyUI parses its args at import (main.py) and reads args.auto_launch only after
     the prestartup scripts, on 0.18.1 and 0.20.1. Never imports ComfyUI: no parsed

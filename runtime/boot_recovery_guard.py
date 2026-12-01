@@ -126,7 +126,7 @@ def boot_decision(data_dir):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Decide whether ComfyUI should be recovered at boot (W1-1.1)."
+        description="Decide whether ComfyUI should be recovered at boot."
     )
     parser.add_argument(
         "--data-dir",

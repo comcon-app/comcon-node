@@ -3,7 +3,7 @@
 ComfyUI sends its sampler previews as binary WebSocket frames to the client id
 that queued the prompt -- the job's own monitor socket (pipeline.py). The
 monitor used to drop every binary frame, so the dashboard showed nothing until
-the job finished (v3-shared/RUN-LATENCY-AUDIT.md finding G).
+the job finished.
 
 The monitor now hands each binary frame to ``put``; ``get`` serves the newest
 one to the backend relay (the TUNNEL route ``/comcon/job-preview``). Only the
@@ -80,7 +80,7 @@ def put(job_id: str, message: bytes) -> bool:
         while len(_frames) > MAX_JOBS:
             _frames.popitem(last=False)
     if first:
-        # Once per job: proves ComfyUI sends this job's previews (V-072 verify).
+        # Once per job: proves ComfyUI sends this job's previews.
         diag.info("[Comcon-Preview] job %s: first preview frame (%s, %d bytes)",
                   str(job_id)[:8], frame[0], len(frame[1]))
     return True

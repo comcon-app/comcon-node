@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Comcon contributors
-"""VIEWER-ATTACHED-BLANK-001 (comcon-node 2.3.67, founder-approved 2026-11-08): THE
+"""VIEWER-ATTACHED-BLANK-001 (comcon-node 2.3.67): THE
 writer of <data_dir>/comfyui.log for a ComfyUI that was started WITHOUT a terminal.
 
 The read-only viewer (boot_console.py) tails comfyui.log. Only a supervisor-launched

@@ -3,8 +3,7 @@
 Every claim (GET /api/worker/job), step progress POST and result POST used the
 module-level ``httpx.get`` / ``httpx.post``, which open a new client -- a fresh
 TCP + TLS setup through the tunnel -- per call. Between two jobs of a batch the
-GPU waited on that (result POST, then claim), ~1 s idle per job
-(v3-shared/RUN-LATENCY-AUDIT.md finding E).
+GPU waited on that (result POST, then claim), ~1 s idle per job.
 
 ``http_for(mod)`` hands those call sites ONE process-wide ``httpx.Client``
 (thread-safe; the progress POSTs run on their own threads). Headers and timeout

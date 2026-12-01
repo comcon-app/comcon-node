@@ -2,7 +2,7 @@
 """DRIVE-MISSING-001 (comcon-node 2.3.66): THE detector of "a custom-node folder or
 a model root this ComfyUI uses is not there" (a drive not mounted yet).
 
-W2, 2026-11-08: after a power outage the NTFS drive holding the custom nodes and
+Seen after a power outage: the NTFS drive holding the custom nodes and
 models failed to mount; ComfyUI started with only comcon-node and nobody was told.
 Now:
   * a start WAITS (bounded, COMCON_BOOT_DRIVE_WAIT_S, default 180 s) for paths that
@@ -15,7 +15,7 @@ Now:
 
 "Missing" = a symlink in <ComfyUI>/custom_nodes whose target does not exist, or an
 extra_model_paths.yaml `base_path` that does not exist. Windows junctions are not
-symlinks to os.path.islink and are not detected (W1 uses none); a path on a hung
+symlinks to os.path.islink and are not detected (rare in practice); a path on a hung
 network mount can block one os.path.exists, as ComfyUI's own import would.
 
 STANDALONE: stdlib only (supervisor.py and prestartup load it by file path).

@@ -1,6 +1,6 @@
 """ComfyUI runs this before torch and before any custom node is imported.
 
-W1-REBOOT-RACE-001 (comcon-node 2.3.63): take the ComfyUI lease, the ONE owner of
+comcon-node 2.3.63: take the ComfyUI lease, the ONE owner of
 "a ComfyUI is starting or running here" (ownership.claim), before anything heavy.
 Loaded by path under ownership.MODULE_KEY so the node import shares the same lease.
 The comcon_node package is not importable yet, and must not be. A broken claim never

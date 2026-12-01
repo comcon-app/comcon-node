@@ -940,7 +940,7 @@ def _monitored_job_thread(
         _release_inflight(str(job_id))   # NODE-2376: the job's run is over here
 
 
-# K7-DEFAULT-COLUMNS-DIFF delivery (Helm 2026-11-18 10:30Z CALL 1, node 2.3.77): the inputs a
+# comcon-node 2.3.77: the inputs a
 # bound text node's prompt is written to, in order. The node's OWN text widget (a string value)
 # wins over a key whose value is a link: a StringConstantMultiline holds "string", an ACE-Step
 # encoder "tags", a CLIPTextEncode "text". Mirrors backend workflow.TEXT_INPUT_KEYS + "tags".

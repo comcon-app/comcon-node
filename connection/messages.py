@@ -703,6 +703,12 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
         set_cached_tier(tier)
         state.tunnel_chunks = _parse_tunnel_chunks(data.get("tunnel_chunks"))
         diag.debug("[Comcon] HELLO_ACK received -- tier cached as '%s'", tier)
+        # The ONE startup line (CONNECTED_TELEMETRY_*): written when the effective
+        # state is KNOWN (TELEMETRY_CONFIG), or <=10 s after the server ACCEPTED
+        # this machine. An open socket is not acceptance: a refused token is closed
+        # right after it, so "Connected" would be followed by "Not signed in".
+        from ..core import console as _console
+        _console.telemetry_on_connect()
         if data.get("update_available"):
             state.update_available = True
             state.latest_version = data.get("latest_version", "")

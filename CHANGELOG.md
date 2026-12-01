@@ -3,6 +3,18 @@ All notable changes to comcon-node. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [2.3.86] - 2026-12-01
+### Changed
+- The console connection lines name the server this install talks to.
+- The "Connected" line is printed only after the server has accepted the connection.
+- The sign-in message after a refused sign-in also names the email verification step.
+- LICENSE holds the GPL-3.0 text only; the copyright and "or later" notice are in NOTICE.
+- The worker no longer sends two fields at connect time that nothing read.
+### Fixed
+- The panel opened by a network address says it only works on the computer that runs ComfyUI and links the dashboard, instead of showing a sign-in screen that cannot work there.
+- The start-after-reboot status says "at login" unless this user's services start without a login.
+- SD-Turbo models are recognised as SD2 at 512, not SDXL.
+
 ## [2.3.85] - 2026-12-01
 ### Added
 - Comi on your own computer can ask which model is loaded in LM Studio or Ollama and use that one, so it is no longer chosen a second time in Comcon.

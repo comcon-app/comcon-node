@@ -69,7 +69,7 @@ const PNG_QUALITY           = 0.7;
 // This file's own version, sent on every pull so the
 // node (and the editor) can tell which comcon_sync.js the tab runs. Pinned
 // equal to core/state.py COMCON_VERSION by tests/test_web_version_pin.py.
-const COMCON_WEB_VERSION = "2.3.85";
+const COMCON_WEB_VERSION = "2.3.86";
 let _embedModeActive = false;
 // In embedded mode, suppress all workflow pushes until we receive the first
 // LOAD_WORKFLOW command. Without this, ComfyUI's auto-loaded startup workflow
@@ -589,7 +589,7 @@ let _lastCapturedDsKey = "";
 // reloads ComfyUI. We bypass skip-unchanged when more than FORCE_PUSH_INTERVAL_MS
 // has elapsed since the last successful push, a fresh push lands in the
 // (possibly empty) backend cache and the editor button re-enables on the next
-// frontend poll (veto V-073).
+// frontend poll.
 let _lastSuccessfulPushAt = 0;
 const FORCE_PUSH_INTERVAL_MS = 60_000;
 
@@ -2496,7 +2496,7 @@ app.registerExtension({
                     checkPendingCommand().catch(() => { /* logged inside */ });
                 }
             });
-            // Veto V-071: visibilitychange catches a tab switch but a window
+            // visibilitychange catches a tab switch but a window
             // that was never minimized (Alt-Tab style focus switch) doesn't
             // always emit it. The window focus companion makes the
             // immediate-poll fire on focus return regardless of visibility

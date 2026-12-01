@@ -159,8 +159,6 @@ HELLO_FIELDS = {
     "python_version": {"type": "str", "required": True},
     "cpu_model": {"type": "str", "required": True},
     "ram_total_mb": {"type": "int|None", "required": True},
-    "hardware_id": {"type": "str", "required": True},
-    "gpu_models": {"type": "list[str]", "required": True},
     "autostarted_at": {"type": "str|None", "required": True},
     "app_control": {"type": "dict|None", "required": True},
     # Sorted sha256 digests of

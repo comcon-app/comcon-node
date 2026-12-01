@@ -2,15 +2,15 @@
 """NODE-CONSOLE-SSOT-001 (2.3.40): THE master of every line comcon-node shows
 in ComfyUI's console (V-261).
 
-Every user-visible console string lives here, frozen, founder-approved. The
+Every user-visible console string lives here, frozen and reviewed. The
 ONLY emitter is ``core/console.user(MSG_ID, **fields)``; everything else is a
 diagnostic and goes to ``<data_dir>/logs/comcon-node.log`` via
 ``core/console.diag``.
 
 Adding, removing or rewording an entry changes
-``tests/golden/console_catalog.json`` and therefore needs a founder
-``Console-copy approved (founder YYYY-MM-DD): <ids or ALL>`` token in the
-commit message (tests/test_console_catalog_golden.py). V-024 alone does NOT
+``tests/golden/console_catalog.json`` and therefore needs the copy approval
+token in the
+commit message (tests/test_console_catalog_golden.py). Permission to edit the code does NOT
 authorize wording.
 
 STANDALONE: this module imports only the stdlib, so the separate-process
@@ -24,7 +24,7 @@ from dataclasses import dataclass
 PREFIX = "[Comcon]"
 APPROVED_2026_10_08 = "founder 2026-10-08"
 
-# Entries moved VERBATIM from founder-approved text that predates the one
+# Entries moved VERBATIM from reviewed text that predates the one
 # prefix (boxes and the separate-process helpers). Frozen as-is; they are the
 # only entries allowed to not start with PREFIX.
 VERBATIM_LEGACY_IDS = frozenset({
@@ -74,11 +74,11 @@ _BOX = "=" * 74
 
 _ENTRIES = (
     Msg("CONNECTED_TELEMETRY_OFF", "info", "user",
-        '[Comcon] Connected to comcon.run. Usage analytics is off. To help improve '
+        '[Comcon] Connected to {server}. Usage analytics is off. To help improve '
         'Comcon, turn it on in Comcon Settings → Privacy → '
         '"Share usage and diagnostics data".'),
     Msg("CONNECTED_TELEMETRY_ON", "info", "user",
-        "[Comcon] Connected to comcon.run. Usage analytics is on. Thank you "
+        "[Comcon] Connected to {server}. Usage analytics is on. Thank you "
         "(usage counts and file names, never your prompts or images)."),
     Msg("TELEMETRY_NOW_ON", "info", "user",
         "[Comcon] Usage analytics is now on."),
@@ -87,9 +87,9 @@ _ENTRIES = (
     Msg("NOT_SIGNED_IN", "info", "user",
         "[Comcon] Not signed in. Open the Comcon panel in ComfyUI to connect this machine."),
     Msg("UNREACHABLE", "warning", "user",
-        "[Comcon] Can't reach comcon.run. Retrying in the background; ComfyUI keeps working."),
+        "[Comcon] Can't reach {server}. Retrying in the background; ComfyUI keeps working."),
     Msg("RECONNECTED", "info", "user",
-        "[Comcon] Reconnected to comcon.run."),
+        "[Comcon] Reconnected to {server}."),
     Msg("AUTH_INVALID", "error", "user",
         "[Comcon] This machine's sign-in is no longer valid. Open the Comcon panel "
         "to sign in again."),
@@ -107,9 +107,9 @@ _ENTRIES = (
         "[Comcon] Stopping ComfyUI (requested from your Comcon dashboard)."),
     Msg("JOB_FAILED", "warning", "user",
         "[Comcon] A Comcon job failed: {reason}. Details are on your dashboard."),
-    # Founder-approved duplicate-launch boxes (09-02 / 09-07), moved verbatim
+    # Duplicate-launch boxes, moved verbatim
     # from __init__.py (only the %-placeholders became named fields).
-    # WORKER-RESTART v2 §6 groups 1-3, verbatim (founder 'I approve all' 2026-11-03).
+    # Restart and take-over lines.
     Msg("DUPLICATE_COMFYUI", "warning", "user",
         "COMCON: another ComfyUI (pid {pid}) is running under its own manager, so this "
         "start is cancelled. Stop it there first, then start again."),
@@ -119,12 +119,12 @@ _ENTRIES = (
     Msg("LAUNCHER_TAKEOVER_RENDERING", "warning", "user",
         "COMCON: ComfyUI (pid {pid}) is rendering a job. Press any key to restart it here "
         "anyway, or wait 30 s: this start is cancelled and the render continues."),
-    # W1 sitting 2026-11-06 (founder-approved, 2.3.64): never promise the window closes
+    # 2.3.64: never promise the window closes
     # (a .bat with `pause` keeps it open); say what happens to THIS start.
     Msg("LAUNCHER_TAKEOVER_REFUSED", "info", "user",
         "COMCON: no key pressed, so this start is cancelled. The render continues in the "
         "other window. You can close this window."),
-    # DRIVE-MISSING-001 (2.3.66, founder-approved 2026-11-08): a start waits for the
+    # 2.3.66: a start waits for the
     # drive that held its custom nodes / models at the last good start; then one line.
     Msg("DRIVE_WAIT", "info", "user",
         "COMCON: waiting up to {minutes} min for the drive with your custom nodes/models "
@@ -136,8 +136,8 @@ _ENTRIES = (
     Msg("SUPERVISOR_MOVED_OLD_WINDOW", "info", "user",
         "COMCON: ComfyUI moved to the window you just started. You can close this window."),
     # SUPERVISOR-IPC-BIND-ONCE-001: a take-over whose stop nobody answered is not a
-    # duplicate on the port (W2 2026-11-03 printed the port box for it).
-    # W1-REBOOT-RACE-001 (2.3.63, founder-approved 2026-11-05): an automatic start after a
+    # duplicate on the port (it once printed the port box for it).
+    # 2.3.63: an automatic start after a
     # reboot finds the user's own launch already starting, and stops (prestartup).
     Msg("LAUNCH_YIELD_TO_USER", "info", "user",
         "COMCON: ComfyUI is already starting in the window you opened, so this automatic "
@@ -163,11 +163,11 @@ _ENTRIES = (
         "(auto-started at {time}; live output follows)"),
     Msg("BOOT_VIEWER_ENDED", "info", "user",
         "ComfyUI is no longer running. You can close this window."),
-    # W1-REBOOT-RACE-001 (2.3.63, founder-approved 2026-11-05): the auto-start viewer whose
+    # 2.3.63: the auto-start viewer whose
     # ComfyUI moved to the window the user started; then it closes.
     Msg("BOOT_VIEWER_MOVED", "info", "user",
         "ComfyUI is now running in the window you started. This window closes in 10 seconds."),
-    # VIEWER-ATTACHED-BLANK-001 (2.3.67, founder-approved 2026-11-08): the attached viewer
+    # 2.3.67: the attached viewer
     # has shown nothing for 20 s (its ComfyUI's output cannot be copied here).
     Msg("BOOT_VIEWER_ATTACHED_QUIET", "info", "user",
         "ComfyUI is running, but its output goes to the program that started it, not to "

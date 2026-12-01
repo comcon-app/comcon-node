@@ -5,7 +5,7 @@
  * poll: Chrome's "intensive throttling" clamps main-thread timers to <=1/min
  * once a tab has been hidden > 5 min, so an editor LOAD_WORKFLOW command could
  * sit unacked for up to a minute, past the frontend editor timeout. The
- * visibilitychange / focus companions (veto V-071) only help when the user
+ * visibilitychange / focus companions only help when the user
  * returns to the tab; they do nothing while the ComfyUI tab is a hidden
  * background render worker.
  *

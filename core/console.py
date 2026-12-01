@@ -268,12 +268,28 @@ def configured_logger_names() -> frozenset:
     return frozenset(_configured_names)
 
 
+def server_name() -> str:
+    """The server this node uses, as a person reads it: host, plus the port when it
+    has one. comcon.run when the config cannot be read."""
+    try:
+        from urllib.parse import urlsplit
+        from .config import load_config, resolve_server_url
+        parts = urlsplit(resolve_server_url(load_config()) or "")
+        host = (parts.hostname or "").removeprefix("www.")
+        return ("%s:%d" % (host, parts.port) if parts.port else host) or "comcon.run"
+    except Exception as exc:
+        diag.debug("[Comcon] server name unreadable (%s)", exc)
+        return "comcon.run"
+
+
 def user(msg_id: str, *, once: bool = False, once_key: Optional[str] = None,
          **fields) -> bool:
     """Emit ONE catalogued line. ``once``/``once_key`` emit at most once per
     process per (msg_id, once_key) until reset_once(). Returns True iff a line
     was written. Never raises (except in strict test mode)."""
     msg = _cm.CATALOG.get(msg_id)
+    if msg is not None and "server" in msg.fields:
+        fields.setdefault("server", server_name())
     try:
         text = _cm.render(msg_id, **fields)
     except _cm.ConsoleTemplateError as exc:

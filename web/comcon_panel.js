@@ -25,7 +25,7 @@
 
 import { app } from "../../scripts/app.js";
 import { comconLog } from "./comcon_log.js";
-import { isAllowedDashboardFrameUrl, isAllowedDashboardOrigin } from "./dashboard_origin.js";
+import { DEFAULT_DASHBOARD_ORIGIN, isAllowedDashboardFrameUrl, isAllowedDashboardOrigin } from "./dashboard_origin.js";
 
 // ---------------------------------------------------------------------------
 // Comcon C-mark logo — official favicon path, steel-blue gradient fill
@@ -89,6 +89,7 @@ const STATE_LOADING    = "loading";
 const STATE_DASHBOARD  = "dashboard";
 const STATE_ERROR      = "error";
 const STATE_VERIFY     = "verify";
+const STATE_REMOTE     = "remote";
 
 let _currentState = null;
 
@@ -96,6 +97,11 @@ let _currentState = null;
 // Fetch dashboard URL from ComfyUI node backend
 // ---------------------------------------------------------------------------
 
+function isIpHost(hostname) {
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.startsWith("[");
+}
+
+// Returns false when the node refuses this page (the panel shows why).
 async function fetchStatus() {
     try {
         const r = await fetch("/comcon/status");
@@ -108,6 +114,12 @@ async function fetchStatus() {
                 let body = null;
                 try { body = await r.json(); } catch (_) { body = null; }
                 if (body && body.policy === "PAGE") {
+                    if (isIpHost(location.hostname)) {
+                        // Another computer on the network: the node answers the panel only on its own machine.
+                        if (_overlayEl) renderOverlayState(STATE_REMOTE, { url: `${DEFAULT_DASHBOARD_ORIGIN}/dashboard` });
+                        updateStatusDot();
+                        return false;
+                    }
                     const port = location.port || (location.protocol === "https:" ? "443" : "80");
                     message = `Open ComfyUI at http://localhost:${port} (or this machine's IP address) to use Comcon. ` +
                         "For your security the Comcon panel does not work through a hostname.";
@@ -117,7 +129,7 @@ async function fetchStatus() {
                 renderOverlayState(STATE_ERROR, { message });
             }
             updateStatusDot();
-            return;
+            return false;
         }
         const d = await r.json();
         _dashboardUrl    = d.dashboard_url    || "";
@@ -734,6 +746,9 @@ function renderOverlayState(nextState, opts = {}) {
             _overlayEl.appendChild(iframe);
             break;
         }
+        case STATE_REMOTE:
+            _overlayEl.appendChild(buildRemoteState(opts && opts.url));
+            break;
         case STATE_ERROR:
             _overlayEl.appendChild(buildNetworkErrorState((opts && opts.message) || "An error occurred."));
             break;
@@ -746,26 +761,40 @@ function showLoginForm(tab) {
     renderOverlayState(tab === "register" ? STATE_REGISTER : STATE_LOGIN);
 }
 
+// The hosts the dashboard allows as a frame parent (its frame-ancestors).
+function isFrameableHost(hostname) {
+    return hostname === "localhost" || hostname === "127.0.0.1";
+}
+
+// The one reading of /comcon/iframe-url's answer.
+function showDashboardAnswer(data) {
+    if (data.reason === "jwt_expired") {
+        renderOverlayState(STATE_EXPIRED);
+        return;
+    }
+    if (data.reason === "no_jwt") {
+        renderOverlayState(STATE_WELCOME);
+        return;
+    }
+    if (data.fallback === true && data.reason === "fetch_error") {
+        renderOverlayState(STATE_ERROR, { message: "Comcon servers are unreachable. Check your internet connection and try again." });
+        return;
+    }
+    if (data.reason === "not_local" && !isFrameableHost(window.location.hostname)) {
+        // ComfyUI opened by a network address: the dashboard refuses to be framed there (blank panel).
+        renderOverlayState(STATE_REMOTE, { url: data.url });
+        return;
+    }
+    renderOverlayState(STATE_DASHBOARD, { iframeUrl: data.url });
+}
+
 async function _transitionToDashboard() {
     if (!_overlayEl) return;
     try {
         const resp = await fetch("/comcon/iframe-url");
         const data = await resp.json();
 
-        if (data.reason === "jwt_expired") {
-            renderOverlayState(STATE_EXPIRED);
-            return;
-        }
-        if (data.reason === "no_jwt") {
-            renderOverlayState(STATE_WELCOME);
-            return;
-        }
-        if (data.fallback === true && data.reason === "fetch_error") {
-            renderOverlayState(STATE_ERROR, { message: "Comcon servers are unreachable. Check your internet connection and try again." });
-            return;
-        }
-
-        renderOverlayState(STATE_DASHBOARD, { iframeUrl: data.url });
+        showDashboardAnswer(data);
     } catch (_) {
         if (_dashboardUrl) {
             renderOverlayState(STATE_DASHBOARD, { iframeUrl: _dashboardUrl });
@@ -810,7 +839,7 @@ async function openOverlay() {
     document.getElementById("cc-btn")?.classList.add("cc-active");
 
     fetch("/comcon/reconnect", { method: "POST" }).catch(() => {});
-    await fetchStatus();
+    if (await fetchStatus() === false) return;
 
     if (!_loggedIn) {
         try {
@@ -832,20 +861,7 @@ async function openOverlay() {
         const resp = await fetch("/comcon/iframe-url");
         const data = await resp.json();
 
-        if (data.reason === "jwt_expired") {
-            renderOverlayState(STATE_EXPIRED);
-            return;
-        }
-        if (data.reason === "no_jwt") {
-            renderOverlayState(STATE_WELCOME);
-            return;
-        }
-        if (data.fallback === true && data.reason === "fetch_error") {
-            renderOverlayState(STATE_ERROR, { message: "Comcon servers are unreachable. Check your internet connection and try again." });
-            return;
-        }
-
-        renderOverlayState(STATE_DASHBOARD, { iframeUrl: data.url });
+        showDashboardAnswer(data);
     } catch (_) {
         if (_dashboardUrl) {
             renderOverlayState(STATE_DASHBOARD, { iframeUrl: _dashboardUrl });
@@ -1154,6 +1170,37 @@ function buildNetworkErrorState(message) {
         openOverlay();
     });
     el.appendChild(retryBtn);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "cc-btn-secondary";
+    closeBtn.textContent = "Close";
+    closeBtn.addEventListener("click", () => closeOverlay());
+    el.appendChild(closeBtn);
+
+    return el;
+}
+
+function buildRemoteState(url) {
+    const el = document.createElement("div");
+    el.className = "cc-auth-panel";
+
+    el.appendChild(_logoRow());
+
+    const body = document.createElement("div");
+    body.className = "cc-auth-body-text";
+    body.textContent = "The Comcon panel opens only on the computer that runs ComfyUI. From here, use the dashboard in its own tab.";
+    el.appendChild(body);
+
+    if (/^https?:\/\//.test(String(url || ""))) {
+        const link = document.createElement("a");
+        link.className = "cc-btn-primary";
+        link.textContent = "Open dashboard";
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.style.cssText = "display:block;text-align:center;text-decoration:none;";
+        el.appendChild(link);
+    }
 
     const closeBtn = document.createElement("button");
     closeBtn.className = "cc-btn-secondary";

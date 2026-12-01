@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Comcon contributors
-"""NODE-START-ONLY-IN-COMFYUI-001 (comcon-node 2.3.67, Helm 2026-11-08): THE answer to
+"""comcon-node 2.3.67: THE answer to
 "is this process a real ComfyUI, so the node may start?".
 
-Three times a test started a REAL node on W2's real data dir and stopped the live
-ComfyUI (11-06, 11-07, 11-08: a renamed copy of comcon-node imported by pytest
+A test once started a REAL node on a developer's real data dir and stopped the live
+ComfyUI (a renamed copy of comcon-node imported by pytest
 before tests/conftest.py could isolate anything). The per-boot IPC token cannot stop
 that: same machine, same data dir. Now the node's start (the ownership claim, the
 supervisor record + spawn, the log copy, the WS connect) runs only when this is True:

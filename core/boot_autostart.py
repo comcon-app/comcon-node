@@ -55,6 +55,9 @@ def _xdg_config_home() -> str:
     return os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
 
 
+LINGER_DIR = "/var/lib/systemd/linger"   # systemd-logind: one empty file per lingering user
+
+
 def mechanism() -> "str | None":
     if os.name == "nt":
         return "hkcu-run"
@@ -65,6 +68,21 @@ def mechanism() -> "str | None":
             return "systemd-user"
         return "xdg-autostart"
     return None
+
+
+def starts_at(mech: "str | None" = None) -> "str | None":
+    """When the hook runs after a reboot: "boot" only for a systemd user whose session
+    starts without a login (linger), else "login"; None without a mechanism."""
+    mech = mech or mechanism()
+    if mech == "systemd-user":
+        try:
+            import pwd
+            user = pwd.getpwuid(os.getuid()).pw_name
+            if os.path.exists(os.path.join(LINGER_DIR, user)):
+                return "boot"
+        except (ImportError, KeyError, OSError):
+            diag.debug("[Comcon] linger state not readable; assuming login")
+    return "login" if mech else None
 
 
 def hook_path(mech: "str | None" = None) -> "str | None":
@@ -458,7 +476,7 @@ def hello_fact(cfg: dict) -> "dict | None":
 # ---------------------------------------------------------------------------
 
 def status(cfg: dict, data_dir: str) -> dict:
-    """What the panel shows: will ComfyUI start after a reboot, and why."""
+    """What the panel shows: will ComfyUI start after a reboot, when, and why."""
     try:
         from ..runtime import boot_recovery_guard as _g
         start, reason = _g.boot_decision(data_dir)
@@ -481,5 +499,7 @@ def status(cfg: dict, data_dir: str) -> dict:
         "installed": inst,
         "mechanism": mech,
         "will_start_after_reboot": will,
+        # "login": it starts when this user next logs in (a headless box may never)
+        "starts_at": starts_at(mech) if will else None,
         "reason": why,
     }

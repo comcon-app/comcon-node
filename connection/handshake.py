@@ -295,16 +295,6 @@ def build_and_send_hello(worker_token: str, comfyui_url: str, os_label: str) -> 
                 _machine_id = state.local_db.get_machine_id()
         except Exception as exc:
             diag.debug("[Comcon] Could not retrieve machine_id for WORKER_HELLO: %s", exc)
-        # The two signals the backend needs to derive the physical-machine
-        # fingerprint. Both are best-effort and both degrade to an empty value,
-        # which the backend maps to LOW confidence -- never to a penalty.
-        _hardware_id = ""
-        try:
-            if state.local_db is not None:
-                _hardware_id = state.local_db.get_hardware_id()
-        except Exception as exc:
-            diag.debug("[Comcon] Could not retrieve hardware_id for WORKER_HELLO: %s", exc)
-        _gpu_models = detect_gpu_set(comfyui_url)
         payload = {
             "type": "WORKER_HELLO",
             "comfyui_url": comfyui_url,
@@ -326,9 +316,6 @@ def build_and_send_hello(worker_token: str, comfyui_url: str, os_label: str) -> 
             # Additive hardware telemetry (display-only).
             "cpu_model": build_cpu_model(),
             "ram_total_mb": get_total_ram_mb(),
-            # Abuse-key signals (NOT display).
-            "hardware_id": _hardware_id,
-            "gpu_models": _gpu_models,
             # Always present, so a manual (re)start sends None and the backend
             # clears the label.
             "autostarted_at": getattr(state, "autostarted_at", None),

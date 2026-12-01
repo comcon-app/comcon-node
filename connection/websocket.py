@@ -9,7 +9,6 @@ Responsibilities:
 Module-level coordination state (used by _on_open inside ws_loop):
 - _active_threads / _threads_lock — track helper threads (sync-oi, hello)
 - _OS_LABEL — short OS label, computed once at import
-- _privacy_notice_shown — log the data-notice once per session
 - _spawn_tracked_thread — spawn + track helper threads, autoclean on completion
 
 These coordination items live here (not in connection/__init__.py) because
@@ -549,10 +548,6 @@ def _get_os_label() -> str:
 
 _OS_LABEL = _get_os_label()
 
-# Privacy notice — print once per ComfyUI session on first successful connection
-_privacy_notice_shown = False
-
-
 # ---------------------------------------------------------------------------
 # Config validity gate
 # ---------------------------------------------------------------------------
@@ -841,7 +836,6 @@ def ws_loop() -> None:
         force_dormant = [False]
 
         def _on_open(ws):
-            global _privacy_notice_shown
             # New connection generation FIRST, so the
             # previous connection's helper threads see it and retire.
             state.ws_generation += 1
@@ -902,15 +896,6 @@ def ws_loop() -> None:
                     "[Comcon] Dropped %d stale tunnel response(s) (older than the %.0fs tunnel window).",
                     _stale, state.TUNNEL_REQUEUE_TTL_S,
                 )
-
-            if not _privacy_notice_shown:
-                _privacy_notice_shown = True
-                # No "pending" line. The ONE
-                # startup line (CONNECTED_TELEMETRY_*) is written when the
-                # effective state is KNOWN: the TELEMETRY_CONFIG the backend
-                # pushes right after this handshake (messages.py), or a <=10 s
-                # fallback to the persisted account consent armed here.
-                _console.telemetry_on_connect()
 
             # The ONE port master (bound port, else ComfyUI's configured
             # --port) -- PromptServer.instance.port does not exist until

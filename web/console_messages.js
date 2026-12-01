@@ -8,17 +8,14 @@
  * detail)), with the one prefix "[Comcon]".
  *
  * Golden mirror: comcon-node/tests/golden/console_catalog_js.json (pinned by
- * tests/console_log.test.mjs). Any add/remove/reword needs a founder
- * `Console-copy approved (founder YYYY-MM-DD): <ids or ALL>` token in the
+ * tests/console_log.test.mjs). Any add/remove/reword needs the copy approval
+ * token in the
  * commit range (scripts/check_node_console.py --approval). An entry with
- * `approved: null` is PENDING founder review, but as of 2026-10-09 the gate
- * no longer lets a changed/added PENDING entry through for free (V-261
- * extension, founder-approved 2026-10-09) -- every change needs the token,
- * `approved: null` or not.
+ * `approved: null` is PENDING review, but as of 2026-10-09 the gate
+ * no longer lets a changed/added PENDING entry through for free -- every
+ * change needs the token, `approved: null` or not.
  *
- * All five entries below were founder-approved 2026-10-09 (Console-copy
- * approved (founder 2026-10-09): PUSH_FAILED, PREVIEW_FAILED, POLL_FAILED,
- * COMMAND_PARSE_FAILED, SIGN_IN_FAILED). Import-free so ComfyUI can
+ * Import-free so ComfyUI can
  * auto-load it.
  */
 

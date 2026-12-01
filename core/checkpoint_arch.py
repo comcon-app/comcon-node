@@ -17,7 +17,8 @@ never loaded:
      stale):
        flux  -- ``double_blocks.*`` + ``single_blocks.*`` (Flux transformer)
        sd35  -- ``joint_blocks.*`` (SD3 / SD3.5 MMDiT)
-       sdxl  -- ``conditioner.embedders.*`` or the UNet's ``label_emb``
+       sdxl  -- the UNet's ``label_emb`` or ``conditioner.embedders.*`` (SD-Turbo has
+                the latter on a 1024-wide UNet: sd2_512)
        sd2   -- the OpenCLIP text encoder (``cond_stage_model.model.*``) or a
                 1024-wide cross-attention context in the UNet
        sd15  -- the CLIP-L text encoder (``cond_stage_model.transformer.*``) or a
@@ -143,8 +144,13 @@ def _from_tensors(header: dict) -> Optional[str]:
         return "flux"
     if any("joint_blocks." in k for k in keys):
         return "sd35"
-    if any(k.startswith("conditioner.embedders.") for k in keys) \
-            or any(k.endswith("diffusion_model.label_emb.0.0.weight") for k in keys):
+    if any(k.endswith("diffusion_model.label_emb.0.0.weight") for k in keys):
+        return "sdxl"
+    if any(k.startswith("conditioner.embedders.") for k in keys):
+        # SD-Turbo is an SD2.1 UNet (1024 wide, trained at 512) saved with SDXL-style
+        # text-encoder names; its own mark is the baked noise schedule.
+        if _context_width(header, keys) == 1024:
+            return "sd2_512" if "denoiser.sigmas" in keys else "sd2"
         return "sdxl"
     if any(k.startswith("cond_stage_model.model.") for k in keys):
         return "sd2"      # OpenCLIP ViT-H text encoder: SD2.x
@@ -152,15 +158,15 @@ def _from_tensors(header: dict) -> Optional[str]:
         return "sd15"     # CLIP-L text encoder: SD1.x
     # A UNet-only file: the cross-attention context width tells SD1.x (768)
     # from SD2.x (1024).
+    return {768: "sd15", 1024: "sd2"}.get(_context_width(header, keys))
+
+
+def _context_width(header: dict, keys: list) -> Optional[int]:
+    """The UNet's cross-attention context width, from its first attn2 key."""
     for k in keys:
         if k.endswith("attn2.to_k.weight") and "diffusion_model" in k:
             shape = _shape(header, k)
-            if shape and len(shape) == 2:
-                if shape[1] == 768:
-                    return "sd15"
-                if shape[1] == 1024:
-                    return "sd2"
-            break
+            return shape[1] if shape and len(shape) == 2 else None
     return None
 
 

@@ -3601,7 +3601,7 @@ PLANNED_STOP_REASONS = ("fleet_sync",)
 IPC_STOP_REASONS = PLANNED_STOP_REASONS + ("takeover",)
 
 
-# W2-TAKEOVER-OLD-LINE-PIPED-LAUNCHER-001 (2.3.78): the terminals a launch can be proven
+# 2.3.78: the terminals a launch can be proven
 # to own, and the stopped ComfyUI pids already told (the line is written once).
 _LAUNCH_TTY_RE = re.compile(r"^/dev/(pts/\d+|tty[A-Za-z0-9]*)$")
 _MOVED_LINE_SAID: set = set()
