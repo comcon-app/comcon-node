@@ -91,7 +91,7 @@ class ProgressReporter:
     def _emit(self, frame: dict, force: bool) -> bool:
         now = self._clock()
         percent = frame.get("percent")
-        # NODE-HASH-WS-DROP-001: only REACHING 0/100 skips the throttle. A
+        # only REACHING 0/100 skips the throttle. A
         # repeat (the fingerprint heartbeat beats at 0 after every chunk) is
         # throttled like any frame; unthrottled it sent ~330 frames/s, the
         # backend relay fell behind and the control WS dropped.

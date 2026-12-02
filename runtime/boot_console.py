@@ -20,7 +20,7 @@ DESIGN -- a VIEWER, never a parent:
     Linux: the user's terminal once a graphical session exists (detected, not
     assumed -- the systemd unit starts before the desktop), else headless + log;
     macOS: Terminal via a generated .command file.
-  * A terminal must never be ComfyUI's parent (V-258 / supervisor._launch_child:
+  * A terminal must never be ComfyUI's parent (supervisor._launch_child:
     that would make proc.poll() describe the terminal, not ComfyUI). A viewer
     has no such coupling: if it dies, ComfyUI is unaffected.
   * READ-ONLY. "Closing the window = user stop" is wrong: a logout, a menu
@@ -28,13 +28,13 @@ DESIGN -- a VIEWER, never a parent:
     window, and one misread leaves ComfyUI off after a reboot the user expected
     it back from. Closing the window NEVER stops
     ComfyUI and NEVER touches the run-state marker; this module has no channel
-    to the supervisor at all (gate G-VIEWER-READONLY). Stop is the dashboard /
+    to the supervisor at all. Stop is the dashboard /
     panel, exactly as for any other worker.
   * The viewer follows the ComfyUI CHILD pid (adopting a crash relaunch by the
     same supervisor), and one lock file per supervisor instance means one
     viewer, never two.
 
-V-258 scope (one window): the viewer is spawned ONCE per boot-recovery
+One window only: the viewer is spawned ONCE per boot-recovery
 supervisor, only from the boot-recover path, and every relaunch still creates
 no surface at all. `CREATE_NEW_CONSOLE` lives here, never in supervisor.py.
 
@@ -54,8 +54,7 @@ import time
 WINDOW_TITLE = "ComfyUI (Comcon auto-start)"
 # These viewer lines are a MIRROR of the catalog entries BOOT_VIEWER_BANNER /
 # BOOT_VIEWER_STARTED / BOOT_VIEWER_ENDED in core/console_messages.py (the
-# master). The viewer cannot import it: V-258's read-only import allowlist
-# (scripts/check_one_window_viewer.py). Detector:
+# master). The viewer cannot import it: the viewer's read-only import allowlist. Detector:
 # comcon-node/tests/test_console_ssot.py::test_boot_viewer_text_mirrors_the_catalog.
 BANNER = (
     "Comcon started ComfyUI automatically because it was running before the "
@@ -698,7 +697,7 @@ ENDED_KEEP_S = 600
 def _other_owner_pid(data_dir: str, mine: int) -> int:
     """A different ComfyUI that now owns this machine's ComfyUI: the lease holder's
     note (ownership.py, comcon_comfyui_<port>.json) or the supervisor record.
-    Read-only: the viewer never takes or tests the lease (G-VIEWER-READONLY)."""
+    Read-only: the viewer never takes or tests the lease."""
     port = 8188
     try:
         with open(os.path.join(data_dir, "comcon_supervisor.json"), "r", encoding="utf-8") as fh:

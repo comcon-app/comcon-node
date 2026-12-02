@@ -39,7 +39,7 @@ __all__ = [
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
-# NODE-FIRST-JOB-METADATA-001: on Windows the atomic swap below is refused
+# on Windows the atomic swap below is refused
 # (PermissionError, WinError 5) while another handle holds the new PNG -- an
 # antivirus scan or a reader of the fresh file. It lets go within moments, so a
 # refused swap is retried for a few seconds before the embed is given up.

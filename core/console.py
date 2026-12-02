@@ -20,7 +20,7 @@ Logger hierarchy (configure_logging):
     directory under ``module_path.replace(".", "_x_")`` (an absolute path, see
     ComfyUI nodes.py load_custom_node), tests import it as ``comcon_node``, so
     a stray ``logging.getLogger(__name__)`` lands under that name. It is
-    configured identically as a safety net; (gate G-NODE-CONSOLE-001) bans
+    configured identically as a safety net; bans
     ``getLogger(__name__)`` so the net should stay empty.
   * ``comcon`` -- legacy name (app_control_report debug lines).
   Each gets propagate=False + the shared file handler.

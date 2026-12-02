@@ -96,7 +96,7 @@ def resolve_model_write_path(model_type: str, filename: str) -> Path:
 
 
 def installed_model_path(model_type: str, filename: str) -> Optional[Path]:
-    """NODE-EXTRA-MODEL-PATHS-001: the file ComfyUI itself would load for
+    """The file ComfyUI itself would load for
     (model_type, filename), searched across EVERY folder ComfyUI registered for
     the type (extra_model_paths.yaml folders included) by ComfyUI's own
     folder_paths.get_full_path -- never a second path list. None when no folder

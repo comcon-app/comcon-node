@@ -80,7 +80,7 @@ Some features need a paid plan; see [pricing](https://comcon.run/pricing).
 
 ## Quick start
 
-**1. Install the node** (tested on ComfyUI 0.18 and 0.20; needs Python 3.10 or newer)
+**1. Install the node** (tested on ComfyUI 0.18.1 and 0.20.1, other versions are not tested yet; needs Python 3.10 or newer)
 
 **For the git way you need git** (Windows: [git-scm.com](https://git-scm.com/downloads)). On Ubuntu or Debian: `sudo apt install git python3-venv` (`python3-venv` is for ComfyUI's virtual environment).
 

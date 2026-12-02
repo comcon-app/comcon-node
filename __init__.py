@@ -54,7 +54,7 @@ import threading
 # FIRST, before any module logs. Puts every
 # comcon logger (incl. this package's real __name__, which ComfyUI derives from
 # the custom_nodes path) behind propagate=False + <data_dir>/logs/comcon-node.log;
-# only core.console.user() reaches ComfyUI's console (V-261).
+# only core.console.user() reaches ComfyUI's console.
 from .core import console as _console
 _console.configure_logging(__name__)
 
@@ -526,7 +526,7 @@ _os.environ.pop(_LEGACY_ENV_GUARD, None)
 _bootstrap_claimed, _bootstrap_owner = _claim_bootstrap(_os.path.dirname(_os.path.realpath(__file__)))
 # The node starts (ownership claim, supervisor
 # record + spawn, log copy, WS connect) ONLY inside a real ComfyUI; a bare import by
-# pytest or any other process starts nothing (core/comfy_host.py, G-NODE-START-ONLY-IN-COMFYUI).
+# pytest or any other process starts nothing (core/comfy_host.py).
 try:
     from .core import comfy_host as _comfy_host
     from .core.config import get_data_dir as _host_data_dir
@@ -706,7 +706,7 @@ else:
                     or any(s in _kl for s in _secret_substrings):
                 _secret_keys.add(_k)
         _env_snapshot = {k: v for k, v in _os.environ.items() if k not in _secret_keys}
-        # NODE-ALLOC-CONF-GROWTH-001: never persist ComfyUI's own allocator
+        # never persist ComfyUI's own allocator
         # entry (it re-adds one on every start; persisting it grew the value
         # by one copy per supervisor relaunch).
         from .runtime import launch_env as _launch_env

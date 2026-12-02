@@ -82,7 +82,7 @@ __all__ = [
 # Version + logger
 # ---------------------------------------------------------------------------
 
-COMCON_VERSION = "2.3.87"
+COMCON_VERSION = "2.3.88"
 
 diag = logging.getLogger("comcon_node")
 
@@ -294,8 +294,8 @@ worker_hostname: str = ""
 # `_TUNNEL_PATH_CORE` is the shared ComfyUI-proxy allowlist and is the
 # DEFENSE-IN-DEPTH mirror of the backend SECURITY MASTER
 # (backend/api/routes/worker_live.py:ALLOWED_TUNNEL_PATHS). It MUST stay
-# byte-identical to that file's `_TUNNEL_PATH_CORE`; the G-SSOT-TUNNEL-PATHS
-# gate in scripts/check-vetoes.sh fails the build if the two literals drift.
+# byte-identical to that file's `_TUNNEL_PATH_CORE`; the build
+# fails if the two literals drift.
 # The two copies are duplicated ON PURPOSE (comcon-node ships to worker boxes
 # without the backend package, so neither can import the other).
 #
@@ -308,7 +308,7 @@ _TUNNEL_PATH_CORE = r'$|\?|api/|extensions/|view(\?|$)|ws(\?|$)|comfyui/|upload/
 # master backend/core/node_tunnel_commands.py:NODE_TUNNEL_COMMANDS (the node
 # ships to worker boxes without the backend package, so it cannot import it).
 # The allowlist alternation below is DERIVED from this tuple, never hand-typed.
-# G-SSOT-NODE-TUNNEL-COMMANDS (scripts/check_node_tunnel_commands.py) fails the
+# The build fails
 # build if this tuple, the master, a backend call site, or a routes.py
 # registration disagree.
 NODE_TUNNEL_COMMAND_PATHS = (
@@ -362,7 +362,7 @@ BLOCKED_PATH_RE = re.compile(
 # allowed `api/` prefix they would let the service install custom nodes, which
 # this node refuses (POWERTOOL_INSTALL). Defense-in-depth MIRROR of the backend
 # master backend/api/routes/worker_live.py:TUNNEL_DENY_PATTERNS; the literal line
-# must be byte-identical (G-SSOT-TUNNEL-DENY).
+# must be byte-identical.
 TUNNEL_DENY_RE = re.compile(
     r'^/(api/)?(v2/)?((manager|customnode|externalmodel|snapshot|comfyui_manager)(/|$)|userdata/(.*/)?(comfyui-manager|__manager)(/|$))',
     re.IGNORECASE,

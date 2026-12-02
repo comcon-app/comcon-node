@@ -29,7 +29,7 @@ except Exception:
 
 
 def _drive_check(own) -> None:
-    """DRIVE-MISSING-001 (2.3.66): before ComfyUI imports its custom nodes, wait
+    """Before ComfyUI imports its custom nodes, wait
     (bounded) for a drive that held them / its models at the last good start, then
     say ONCE what is still missing (core/drive_wait.prestartup_check). Only the
     ComfyUI that owns this install."""

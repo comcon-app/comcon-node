@@ -135,7 +135,7 @@ def _registry_resync_loop(worker_token: str, server_url: str, generation=None,  
 
     Runs as a tracked daemon thread beside the telemetry flush thread.
     Exits when state.connected goes False so the thread lifecycle matches
-    the WS connection lifetime. The poll transport (COMPAT-POLL-REGISTRY-SYNC-001)
+    the WS connection lifetime. The poll transport
     runs the SAME loop with ``alive`` = its own lifetime and ``notify=False``:
     REGISTRY_SYNC_READY / FAILED are control-WS frames and there is no WS then.
 
@@ -224,7 +224,7 @@ def _spawn_sync_once(worker_token: str, server_url: str) -> None:
 
 
 def start_poll_registry_sync(worker_token: str, server_url: str) -> None:
-    """COMPAT-POLL-REGISTRY-SYNC-001: a poll-transport worker (transport: poll, or no
+    """A poll-transport worker (transport: poll, or no
     websocket-client) syncs its node registry like a WS one -- the SAME one-shot
     sync_object_info and the SAME _registry_resync_loop, bound to the poll loop's
     life (state.poll_active). Without it the backend never gets a node_registries

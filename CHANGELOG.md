@@ -3,6 +3,12 @@ All notable changes to comcon-node. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [2.3.88] - 2026-12-02
+### Changed
+- Code comments no longer carry internal ticket or check names.
+- A PID file with bytes that are not text no longer stops the node from reading it.
+- The README names the ComfyUI versions the node was tested on (0.18.1 and 0.20.1).
+
 ## [2.3.87] - 2026-12-02
 ### Changed
 - SECURITY.md lists every process the node starts or stops, every host it contacts and every folder it writes.

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""SUPERVISOR-IPC-TOKEN-001 (comcon-node 2.3.65): THE per-boot secret of the
+"""THE per-boot secret of the
 supervisor IPC port (127.0.0.1:17188).
 
 The port is fixed and reachable by any local process. A test run on a worker
 reached the LIVE supervisor through it and stopped the user's ComfyUI twice
-(2026-11-06 15:41Z, 2026-11-07 01:17Z: TEST-REACHES-LIVE-SUPERVISOR-IPC-001).
+(on 2026-11-06 and 2026-11-07).
 Now the supervisor that BINDS the port writes a fresh random token to
 <data_dir>/comcon_ipc.token and acts on a command only when it
 carries that token (POSIX 0600; Windows: the per-user %APPDATA% ACL). Every real sender (ComfyUI's node, a launcher take-over, the

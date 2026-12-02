@@ -21,7 +21,6 @@ than 2.3.63, which holds no lease (legacy_owner, transitional).
 
 Standalone: stdlib + core/*.py siblings loaded by path (this runs inside ComfyUI
 before our package is imported). Detector: scripts/check_comfy_owner.py
-(G-COMFY-OWNER in check-vetoes).
 """
 from __future__ import annotations
 
@@ -276,7 +275,7 @@ def legacy_identity(data_dir: str, pid: int) -> str:
 def legacy_owner(data_dir: str, port: int, *, me=None, alive=None, served=None, identity=None):
     """TRANSITIONAL (remove once no pre-2.3.63 node runs): a ComfyUI from an older
     node holds no lease. It is the recorded ComfyUI, alive, on this port, serving,
-    and not proven to be another process (LEGACY-OWNER-LAUNCHED-AT-IDENTITY-001: a
+    and not proven to be another process (a
     dead ComfyUI's pid handed to another program is no owner). "unknown" still
     counts here, so nothing starts a second ComfyUI over it; the take-over in claim()
     stops it only on "match". Returns its pid or None."""
@@ -318,7 +317,7 @@ def push_stop_child(data_dir: str = None) -> bool:
     """The supervisor's stop_child verb (core/supervisor_link.push_ipc_command).
     reason "takeover" (2.3.64): the old supervisor tells ITS window where ComfyUI went
     (SUPERVISOR_MOVED_OLD_WINDOW); an older supervisor ignores the field.
-    token (2.3.65, SUPERVISOR-IPC-TOKEN-001): read from THIS install's data dir; the
+    token: read from THIS install's data dir; the
     supervisor refuses a command without it (a test's temp data dir has none)."""
     try:
         tok = _sibling("core/ipc_token.py", "ipc_token").read(data_dir or _data_dir())
@@ -427,7 +426,7 @@ def claim(origin: str = None, *, data_dir=None, port=None, me=None, env=None, ar
     env = os.environ if env is None else env
     origin = origin or env.get(ORIGIN_ENV) or "user"
     data_dir = data_dir or _data_dir()
-    # NODE-START-ONLY-IN-COMFYUI-001 (2.3.67): only a real ComfyUI (or an isolated
+    # only a real ComfyUI (or an isolated
     # node test) may take the lease, stop an owner or write a note (core/comfy_host.py).
     if not _sibling("core/comfy_host.py", "comfy_host").is_comfyui_host(data_dir):
         return "not_comfyui"

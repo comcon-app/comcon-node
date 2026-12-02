@@ -69,7 +69,7 @@ const PNG_QUALITY           = 0.7;
 // This file's own version, sent on every pull so the
 // node (and the editor) can tell which comcon_sync.js the tab runs. Pinned
 // equal to core/state.py COMCON_VERSION by tests/test_web_version_pin.py.
-const COMCON_WEB_VERSION = "2.3.87";
+const COMCON_WEB_VERSION = "2.3.88";
 let _embedModeActive = false;
 // In embedded mode, suppress all workflow pushes until we receive the first
 // LOAD_WORKFLOW command. Without this, ComfyUI's auto-loaded startup workflow
@@ -1099,7 +1099,7 @@ async function captureAndPushPng(allowHighRes = false) {
                     // for a different workflow. Set by _pushContent from the gate.
                     workflow_id: capturedWorkflowId,
                     // The djb2 content hash is NOT sent - it is node-only
-                    // (skip-unchanged, recorded below via rec.contentHash; veto V-222).
+                    // (skip-unchanged, recorded below via rec.contentHash).
                     // Persistent-cache freshness hash (FNV-1a-64). Worker-only;
                     // used as a hash-only freshness probe for the editor-image cache.
                     freshness_hash: freshnessHash,

@@ -1,6 +1,6 @@
 /**
  * console_messages.js - the ONE catalog of comcon-node's browser-console
- * error lines (NODE-CONSOLE-SSOT-001 lane 3, the browser half of V-261).
+ * error lines (the browser half of the console catalog).
  *
  * Only REAL failures get an entry; everything else in web/*.js is
  * debug-gated diagnostics (comconLog.diag, silent unless comcon_debug=1).

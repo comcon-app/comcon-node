@@ -70,7 +70,7 @@ def poll_loop(forced: bool = False) -> None:
                 continue
 
             if not registry_sync_started:
-                # COMPAT-POLL-REGISTRY-SYNC-001: the same registry sync the WS
+                # the same registry sync the WS
                 # path starts on connect, once, when the config is first usable.
                 from .websocket import start_poll_registry_sync
                 start_poll_registry_sync(worker_token, server_url)

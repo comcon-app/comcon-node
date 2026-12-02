@@ -10,7 +10,7 @@ to the same tag within one process run (so a diag file still correlates
 "the same user" across lines), but the tag cannot be reversed or matched
 against another run, another machine, or the backend.
 
-Gate: scripts/check_node_console.py (gate G-NODE-CONSOLE-001, PII rule) fails on any
+Gate: scripts/check_node_console.py fails on any
 logging call in comcon-node whose arguments name an identifier
 (email / user_id / token / machine_id ...) outside ``redact(...)``.
 

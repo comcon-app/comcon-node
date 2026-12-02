@@ -99,7 +99,7 @@ ROUTES: tuple[Route, ...] = (
     # cookie; both must match, and the cookie is cleared with the answer.
     Route("GET", "/comcon/f/{flow}/oauth/callback", Policy.OAUTH_FLOW, "_handle_oauth_callback"),
     # The workflow / projects / run / upload-image routes do not exist: nothing
-    # calls them (gate G-NODE-DEAD-HTTP-001 in scripts/check-vetoes.sh).
+    # calls them.
     # --- own per-request HMAC token (verified by the handler) ---
     Route("GET", "/comcon/image", Policy.SIGNED, "_handle_comcon_image"),
     Route("POST", "/comcon/upload-media", Policy.SIGNED, "_handle_upload_media"),

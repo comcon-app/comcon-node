@@ -36,8 +36,7 @@ _HARDWARE_ID_SALT = "comcon-v1"
 #
 # LOCKSTEP: backend/core/machine_fingerprint.py carries the same list (as
 # precomputed hashes, because the backend only ever sees the digest) and is the
-# load-bearing half for already-fielded nodes. Keep the two in sync; pinned by
-# gate G-FINGERPRINT-SSOT in scripts/check-vetoes.sh.
+# load-bearing half for already-fielded nodes. Keep the two in sync; a test pins them.
 #
 # Compared case-insensitively after stripping, so the vendor casings that ship
 # in the wild ("To Be Filled By O.E.M." vs "To be filled by O.E.M.") all match.

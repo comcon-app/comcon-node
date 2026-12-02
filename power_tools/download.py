@@ -389,8 +389,7 @@ def _download_claimed(
 
     # 4. Already installed: identical -> done, different -> never clobber.
     # The destination first, then ComfyUI's own lookup across every folder it
-    # registered for the type (extra_model_paths.yaml included,
-    # NODE-EXTRA-MODEL-PATHS-001): a same-named file in another folder is
+    # registered for the type (extra_model_paths.yaml included): a same-named file in another folder is
     # never shadowed by a second copy.
     existing = dest if os.path.lexists(dest) else None
     if existing is None:

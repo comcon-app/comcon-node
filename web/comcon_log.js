@@ -1,6 +1,6 @@
 /**
  * comcon_log.js - the ONE browser-console writer for comcon-node's web/*.js
- * (browser half of veto V-261).
+ * (the browser half of the console catalog).
  *
  *   comconLog.diag(...args)        diagnostics. Printed ONLY when debug is on:
  *                                  localStorage "comcon_debug" === "1" or the
@@ -12,8 +12,7 @@
  *                                  repeats go to diag (a 2 s poll must not
  *                                  flood devtools).
  *
- * No other web/*.js file may call console.* (G-NODE-CONSOLE-001, JS rule in
- * scripts/check_node_console.py). Import-free apart from the catalog, so it
+ * No other web/*.js file may call console.* (a build check enforces it). Import-free apart from the catalog, so it
  * is unit-testable in node and safe for ComfyUI to auto-load.
  */
 import { CONSOLE_MESSAGES, CONSOLE_PREFIX } from "./console_messages.js";

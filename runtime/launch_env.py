@@ -3,7 +3,7 @@
 """
 comcon-node/runtime/launch_env.py
 =================================
-NODE-ALLOC-CONF-GROWTH-001: the ONE rule for a ComfyUI launch environment's
+The ONE rule for a ComfyUI launch environment's
 PYTORCH_CUDA_ALLOC_CONF.
 
 ComfyUI's cuda_malloc.py adds its own "backend:cudaMallocAsync" entry on every

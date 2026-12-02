@@ -215,7 +215,7 @@ def worker_hostname_for(os_label: str, gpu: str) -> str:
 
 
 def resolve_worker_hostname(os_label: str, should_abort=None) -> str:
-    """COMPAT-POLL-REGISTRY-SYNC-001: the poll transport never runs the WS hello, which was the only place
+    """The poll transport never runs the WS hello, which was the only place
     state.worker_hostname was set -- so a forced-poll worker could neither claim jobs nor sync its registry.
     This resolves it the hello's way: wait on the SAME readiness gate, detect the GPU, the same rule."""
     ready = comfy_ready.wait_until_serving(comfy_ready.STARTUP_READY_WAIT_S, should_abort=should_abort)

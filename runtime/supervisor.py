@@ -401,7 +401,7 @@ def _pid_alive(pid: int, log_path: "str | None" = None) -> bool:
 
 def _read_fields(pid_path: str) -> "list[str]":
     """The whitespace-separated tokens of a PID file (the file holds a pid and a few numbers)."""
-    with open(pid_path, encoding="utf-8") as fh:
+    with open(pid_path, encoding="utf-8", errors="replace") as fh:
         return fh.read().split()
 
 
@@ -1801,7 +1801,7 @@ def _launch_child(cfg: dict, json_path: str, log_path: str, state: dict,
 
     env = os.environ.copy()
     env.update(env_snapshot)
-    # NODE-ALLOC-CONF-GROWTH-001: ComfyUI adds its own allocator entry on start;
+    # ComfyUI adds its own allocator entry on start;
     # one inherited from this process's environ (spawned from inside ComfyUI) or
     # from a JSON an older node wrote would make it grow per relaunch.
     _le = _load_sibling("launch_env")
@@ -1919,7 +1919,7 @@ def _launch_child(cfg: dict, json_path: str, log_path: str, state: dict,
             # i.e. permanently BLANK. On the log floor ComfyUI's output is in the
             # log by definition, so it runs with a HIDDEN console instead
             # (CREATE_NO_WINDOW; its own git/pip children inherit it rather than
-            # each flashing a window). Still no new surface (veto V-258).
+            # each flashing a window). Still no new surface.
             kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
     if _plan["new_session"]:
@@ -1958,7 +1958,7 @@ def _launch_child(cfg: dict, json_path: str, log_path: str, state: dict,
         else:
             cfg.pop("comfy_log_offset", None)
         _write_json(json_path, cfg)
-        # The log floor is never the user-visible end state (veto V-258). Boot recovery opens its own, with its banner.
+        # The log floor is never the user-visible end state. Boot recovery opens its own, with its banner.
         if not _rendered_into_sink and "COMCON_AUTOSTARTED_AT" not in (extra_env or {}):
             _open_viewer_once(os.path.dirname(log_path), log_path, _comfy_log_offset or 0,
                               proc.pid, reason="relaunch")
@@ -3548,7 +3548,7 @@ def _open_viewer_once(data_dir, log_path, offset, comfyui_pid, _spawn_viewer=Non
     across relaunches, so a live viewer needs nothing; a viewer the user closed comes
     back at the next launch. Never raises; a missing module or no desktop leaves
     ComfyUI running. The window has NO channel back to this supervisor: closing it
-    never stops ComfyUI (G-VIEWER-READONLY)."""
+    never stops ComfyUI."""
     global _VIEWER_STALE_CLEARED
     if _VIEWER_SPAWN_IN_FLIGHT.is_set():
         return

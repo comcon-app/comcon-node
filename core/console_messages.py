@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""NODE-CONSOLE-SSOT-001 (2.3.40): THE master of every line comcon-node shows
-in ComfyUI's console (V-261).
+"""THE master of every line comcon-node shows
+in ComfyUI's console.
 
 Every user-visible console string lives here, frozen and reviewed. The
 ONLY emitter is ``core/console.user(MSG_ID, **fields)``; everything else is a
@@ -135,7 +135,7 @@ _ENTRIES = (
     # Printed by the OLD supervisor into its ComfyUI's window on a take-over stop.
     Msg("SUPERVISOR_MOVED_OLD_WINDOW", "info", "user",
         "COMCON: ComfyUI moved to the window you just started. You can close this window."),
-    # SUPERVISOR-IPC-BIND-ONCE-001: a take-over whose stop nobody answered is not a
+    # a take-over whose stop nobody answered is not a
     # duplicate on the port (it once printed the port box for it).
     # 2.3.63: an automatic start after a
     # reboot finds the user's own launch already starting, and stops (prestartup).

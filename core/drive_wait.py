@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""DRIVE-MISSING-001 (comcon-node 2.3.66): THE detector of "a custom-node folder or
+"""THE detector of "a custom-node folder or
 a model root this ComfyUI uses is not there" (a drive not mounted yet).
 
 Seen after a power outage: the NTFS drive holding the custom nodes and
