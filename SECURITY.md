@@ -16,10 +16,10 @@ We reply within 5 working days, keep you informed, and publish a fix and an advi
 This repository: the comcon-node code that runs on your computer. Problems with the comcon.run service itself can be reported the same way; we will route them.
 
 ## What this code starts, contacts and touches
-For reviewers and automated scanners. This is the list for version 2.3.86; every item is in the source of this repository. The README section "What this node does on your machine" is the user-facing version. The node does not run downloaded code: there is no `eval`, no `exec` of data, and no `pip install` at run time. The `base64` calls encode image and file bytes inside the Comcon connection's own messages.
+For reviewers and automated scanners. This is the list for this version; every item is in the source of this repository. The README section "What this node does on your machine" is the user-facing version. The node does not run downloaded code: there is no `eval`, no `exec` of data, and no `pip install` at run time. The `base64` calls encode image and file bytes inside the Comcon connection's own messages.
 
 ### Processes it starts
-Every start uses an argument list, with one exception (named below the table). The commands are fixed, except the one ComfyUI start command that ComfyUI was started with.
+Every start uses an argument list and no shell. The commands are fixed, except the one ComfyUI start command that ComfyUI was started with.
 | What | Where | Why |
 |---|---|---|
 | its own helper, `runtime/supervisor.py`, with the Python that runs ComfyUI | `__init__.py` | restart ComfyUI after a crash, carry out Stop / Restart from the dashboard |
@@ -33,7 +33,7 @@ Every start uses an argument list, with one exception (named below the table). T
 | a terminal program, `gsettings`, `open -a Terminal`, `notify-send` | `runtime/boot_console.py` | show ComfyUI's output after an automatic restart |
 | `core/focus_helper.py` with `python -I`, and your default browser (`open` on macOS) | `core/window_focus.py` | open a dashboard page in a new browser window and keep your focus where it was |
 
-**One use of a shell:** `runtime/app_control.py`, function `run_with_hard_error_mode`, calls `subprocess.call(command, shell=True)`. The node itself never calls it. Only `_main` in the same file calls it (`--launch-env`, `--launch-file`), and the only caller of that is a Windows boot-guard `.cmd` that is not part of this package. It runs a Windows launch script with Windows error dialogs suppressed. It moves out of the shipped files in version 2.3.87.
+There is no use of a shell (`shell=True`) in this package. A Windows boot-guard `.cmd` that the node never calls has its own launcher, which is not part of this package.
 
 ### Processes it stops or checks
 - **Stops:** the ComfyUI it started (Stop and Restart in the dashboard, or when you start a second ComfyUI on the same port), its own helper and console window (`runtime/supervisor.py`, `runtime/ownership.py`, `uninstall.py`, `runtime/boot_console.py`). Windows `TerminateProcess` or POSIX signals, always on a process id the node recorded itself.

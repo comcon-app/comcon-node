@@ -3,6 +3,12 @@ All notable changes to comcon-node. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [2.3.87] - 2026-12-02
+### Changed
+- SECURITY.md lists every process the node starts or stops, every host it contacts and every folder it writes.
+- No file in the package starts a shell: the launcher of the Windows boot guard is not part of it any more.
+- Two internal imports and two file reads use plain forms.
+
 ## [2.3.86] - 2026-12-01
 ### Changed
 - The console connection lines name the server this install talks to.

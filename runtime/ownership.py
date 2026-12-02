@@ -25,6 +25,7 @@ before our package is imported). Detector: scripts/check_comfy_owner.py
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import platform
@@ -133,8 +134,8 @@ def note_path(data_dir: str, port: int) -> str:
 # no lock" (a network home dir, ENOLCK): then the lease cannot decide anything and
 # this process runs without one (never a false owner); the boot precheck's record +
 # served check and the 015 port settle still apply (the retired guards stay retired).
-_HELD_ERRNOS = {getattr(__import__("errno"), n) for n in ("EAGAIN", "EACCES", "EDEADLK", "EWOULDBLOCK")
-                if hasattr(__import__("errno"), n)}
+_HELD_ERRNOS = {getattr(errno, n) for n in ("EAGAIN", "EACCES", "EDEADLK", "EWOULDBLOCK")
+                if hasattr(errno, n)}
 LOCK_UNSUPPORTED: dict = {}     # port -> errno, when the lock itself is unavailable
 
 

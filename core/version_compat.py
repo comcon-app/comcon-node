@@ -270,11 +270,7 @@ def _do_detect(port: int, probe_http: bool = True) -> VersionInfo:
 def _read_version_in_process() -> Optional[str]:
     """The version ComfyUI itself imported. comcon-node runs in-process."""
     try:
-        import sys as _sys
-        mod = _sys.modules.get("comfyui_version")
-        if mod is None:
-            import importlib
-            mod = importlib.import_module("comfyui_version")
+        import comfyui_version as mod   # the module ComfyUI itself imported (sys.modules first)
         v = getattr(mod, "__version__", None)
         if not v:
             return None

@@ -399,13 +399,19 @@ def _pid_alive(pid: int, log_path: "str | None" = None) -> bool:
     return _posix_pid_alive(pid)
 
 
+def _read_fields(pid_path: str) -> "list[str]":
+    """The whitespace-separated tokens of a PID file (the file holds a pid and a few numbers)."""
+    with open(pid_path, encoding="utf-8") as fh:
+        return fh.read().split()
+
+
 def _read_pid_file(pid_path: str) -> "tuple[int | None, float | None]":
     """Parse (pid, start_time) from the PID file.
 
     Line 1 is the pid; optional line 2 is the recorded process start time
     (epoch seconds). A legacy bare-pid file returns start_time None.
     """
-    fields = Path(pid_path).read_text().split()
+    fields = _read_fields(pid_path)
     pid = int(fields[0])
     start = float(fields[1]) if len(fields) > 1 else None
     return pid, start
@@ -418,7 +424,7 @@ def _read_pid_tokens(pid_path: str) -> dict:
     Readers that split() and use only fields 0-1 are unaffected."""
     out: dict = {}
     try:
-        fields = Path(pid_path).read_text().split()
+        fields = _read_fields(pid_path)
     except OSError:
         return out
     for f in fields[2:]:

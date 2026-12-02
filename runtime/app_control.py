@@ -559,31 +559,3 @@ def with_display_paths(blocks: list, roots: list) -> list:
     """Copies of `blocks` whose path is a display path (never the user's raw
     disk layout): what may leave the machine."""
     return [dict(b, path=display_path(str(b.get("path", "")), roots)) for b in blocks or []]
-
-
-def run_with_hard_error_mode(command: str, kernel32=None, call=None) -> int:
-    """Run a shell `command` with HARD_ERROR_MODE set in THIS process first, so
-    the command (and the ComfyUI it starts) inherit it. For the Windows at-boot
-    guard .cmd: cmd.exe cannot call SetErrorMode itself."""
-    import subprocess
-    suppress_hard_error_dialogs(kernel32=kernel32)
-    return int((call or subprocess.call)(command, shell=True))
-
-
-def _main(argv: list) -> int:
-    """`python app_control.py --launch-env NAME` runs the command in env NAME;
-    `--launch-file PATH` runs that .cmd/.bat. Both with the hard-error mode."""
-    if len(argv) == 2 and argv[0] == "--launch-env":
-        command = os.environ.get(argv[1], "")
-    elif len(argv) == 2 and argv[0] == "--launch-file":
-        command = '"%s"' % argv[1]
-    else:
-        return 2
-    if not command.strip():
-        return 2
-    return run_with_hard_error_mode(command)
-
-
-if __name__ == "__main__":
-    import sys as _sys
-    _sys.exit(_main(_sys.argv[1:]))
