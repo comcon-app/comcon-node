@@ -3,6 +3,13 @@ All notable changes to comcon-node. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [2.3.89] - 2026-12-03
+### Security
+- The Comcon panel works only in a browser you paired with this ComfyUI: the node writes a pairing code to the terminal ComfyUI was started from (and to a file only your user can read), you type it once in the panel. Without pairing, every panel route answers 401 and returns no account details. The code is never written to ComfyUI's own log.
+- A container's network gateway no longer counts as this computer.
+- The model server Comi uses must be a plain host name or IP address that you added on this worker (this computer is always allowed). Link-local and cloud metadata addresses are always refused.
+- Image metadata is written only to files inside ComfyUI's output folder.
+
 ## [2.3.88] - 2026-12-02
 ### Changed
 - Code comments no longer carry internal ticket or check names.

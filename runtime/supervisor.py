@@ -57,6 +57,31 @@ _HALTED_FILE = "comcon_supervisor_halted.json"
 _PROGRESS_FILE = "comcon_supervisor_progress.json"
 _IPC_HOST = "127.0.0.1"
 _IPC_PORT = 17188
+#: 2.3.89: ONE deadline per IPC connection (it was 2 s per read, so a slow local client could hold the
+#: single-threaded listener -- and with it Stop / Restart -- for as long as it trickled bytes)
+_IPC_CONN_DEADLINE_S = 2.0
+_IPC_MAX_LINE = 64 * 1024
+
+
+def _ipc_recv_until_deadline(conn, deadline_s: float = _IPC_CONN_DEADLINE_S, max_bytes: int = _IPC_MAX_LINE,
+                             clock=time.monotonic) -> bytes:
+    """Read one line from an IPC connection: stop at the newline, at max_bytes or when the connection's ONE
+    deadline is reached, whichever comes first."""
+    end = clock() + deadline_s
+    buf = b""
+    while b"\n" not in buf and len(buf) < max_bytes:
+        left = end - clock()
+        if left <= 0:
+            break
+        conn.settimeout(left)
+        try:
+            chunk = conn.recv(512)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf += chunk
+    return buf
 
 # ── external-manager recurrence detection ─────────────────────────────────
 # A COUNTER alongside the adopt-wait path, NOT a new code path.
@@ -2559,13 +2584,7 @@ def _start_ipc_listener(data_dir: str, log_path: str) -> None:
             except OSError:
                 break
             try:
-                buf = b""
-                conn.settimeout(2.0)
-                while True:
-                    chunk = conn.recv(512)
-                    buf += chunk
-                    if not chunk or b"\n" in buf:
-                        break
+                buf = _ipc_recv_until_deadline(conn)
                 line = buf.split(b"\n")[0].decode("utf-8", errors="replace")
                 if not line.strip():
                     continue            # a liveness probe (ipc_port_held / supervisor_up)
@@ -3420,9 +3439,8 @@ def _scan_app_control_block(data_dir, log_path, json_path, exit_code) -> list:
 
 
 def _boot_net_wait(data_dir, log_path, _wait=None, _budget=None) -> bool:
-    """Boot recovery ONLY -- before launching, wait (bounded) for outbound
-    reachability, so SAC's Defender cloud re-check of an expired DLL verdict
-    can happen. Then proceed either way. A user start and a crash
+    """Boot recovery ONLY -- before launching, wait (bounded) until the Comcon
+    server answers (no third-party host, 2.3.89). Then proceed either way. A user start and a crash
     relaunch never come here."""
     mod = _load_sibling("app_control")
     if mod is None:
@@ -3431,7 +3449,7 @@ def _boot_net_wait(data_dir, log_path, _wait=None, _budget=None) -> bool:
     budget = mod.boot_net_wait_budget() if _budget is None else _budget
     if budget <= 0:
         return False
-    targets = [mod.server_target(data_dir), mod.MICROSOFT_PROBE]
+    targets = [mod.server_target(data_dir)]
     ok, waited, hit = (_wait or mod.wait_for_network)(targets, max_wait_s=budget)
     if ok:
         _log(log_path, "Boot recovery: network reachable (%s:%s) after %.0fs"

@@ -33,14 +33,14 @@ from ..core.state import (
     ConnectionState,
     ws_send,
 )
-from ..core.config import load_config, save_config_field
+from ..core.config import drop_retired_fields, load_config, save_config_field
 from ..core import supervisor_link as _supervisor_link
 from ..core.redact import redact
 from ..core.utils import get_comfyui_port, set_cached_tier
 from ..core import state
 from ..storage import _now
 from ..storage.jobs import update_local_job, delete_jobs_for_user, get_local_prompt_id
-from .tunnel import is_path_allowed, make_http_request
+from .tunnel import is_request_allowed, make_http_request
 from .llm_door import (
     make_llm_request,
     is_llm_path_allowed,
@@ -489,7 +489,7 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
         # (make_http_request falls back to 25 s).
         frame_timeout_s = data.get("timeout_s")
 
-        if not is_path_allowed(path):
+        if not is_request_allowed(method, path):
             diag.warning("[Comcon] Blocked disallowed tunnel path: %s", path)
             ws_send({
                 "type": "HTTP_RESPONSE",
@@ -1074,11 +1074,11 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
 
     elif msg_type == "FORCE_LOGOUT":
         diag.warning("[Comcon] Force logout received from server. Clearing credentials.")
-        save_config_field("cloud_token", "")
         save_config_field("worker_token", "paste-your-token-here")
         save_config_field("user_email", "")
         save_config_field("user_tier", "free")
         save_config_field("jwt", "")
+        drop_retired_fields()       # a cloud_token an older node saved (2.3.89: never stored any more)
         # Defence in depth. Clearing the DISK config is NOT
         # enough: api/routes.py holds the minted worker JWT in a MODULE-LEVEL
         # cache, and _mint_worker_jwt serves that cache while it has headroom.
@@ -1224,10 +1224,10 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
             # back so the dashboard shows what is on this machine.
             from ..core import boot_autostart as _ba
             try:
-                save_config_field("boot_autostart_enabled", data.get("boot_autostart_enabled") is not False)
+                save_config_field("boot_autostart_enabled", data.get("boot_autostart_enabled") is True)
                 _ba.reapply(load_config())
                 diag.info("[Comcon] login entry setting applied: enabled=%s",
-                          data.get("boot_autostart_enabled") is not False)
+                          data.get("boot_autostart_enabled") is True)
             except Exception:
                 diag.exception("[Comcon] login entry setting could not be applied")
             try:
@@ -1244,6 +1244,15 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
             llm_host = str(data.get("host") or "").strip()
             llm_port = data.get("port")
             llm_model = str(data.get("model") or "").strip()
+            # The server may only PICK a model server the owner allowed on this worker (2.3.89: llm_door).
+            from .llm_door import llm_host_allowed, plain_llm_host
+            plain = plain_llm_host(llm_host) if llm_host else None
+            if llm_host and (plain is None or not llm_host_allowed(plain, load_config())):
+                diag.error("[Comcon] COMI_LLM_CONFIG refused: %r is not a model server allowed on this "
+                           "computer (add it in the Comcon panel)", llm_host)
+                llm_host = ""
+            elif plain:
+                llm_host = plain
             if llm_host and llm_port is not None:
                 save_config_field("llm_host", llm_host)
                 save_config_field("llm_port", int(llm_port))

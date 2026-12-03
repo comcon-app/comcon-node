@@ -21,10 +21,26 @@ from ..core.utils import get_comfyui_port
 
 
 def is_path_allowed(path: str) -> bool:
-    """Return True only if the path passes the allowlist and blocklist."""
+    """Return True only if the path passes the allowlist and blocklist (any method; see is_request_allowed)."""
     if BLOCKED_PATH_RE.search(path) or tunnel_path_denied(path):
         return False
     return bool(ALLOWED_PATH_RE.match(path))
+
+
+def is_request_allowed(method: str, path: str) -> bool:
+    """THE tunnel check (2.3.89): the path passes is_path_allowed AND the method is the one the exact list
+    (state.TUNNEL_EXACT) or, for a relayed /comcon/ command, the one route table gives it."""
+    import re as _re
+    from ..core import state as _state
+    from ..core.route_policy import route_for_path
+    if not isinstance(path, str) or not is_path_allowed(path):
+        return False
+    method = str(method or "").upper()
+    if path.startswith("/comcon/"):
+        route = route_for_path(path.split("?", 1)[0])
+        return route is not None and route.method == method
+    rel = path[1:]
+    return any(method in methods and _re.match(pattern, rel) for methods, pattern in _state.TUNNEL_EXACT)
 
 
 # The local-ComfyUI fetch budget is the BACKEND's (its
@@ -48,6 +64,34 @@ def coerce_tunnel_timeout_s(raw: object) -> float:
     if val != val or val in (float("inf"), float("-inf")):  # NaN / inf
         return DEFAULT_TUNNEL_TIMEOUT_S
     return max(MIN_TUNNEL_TIMEOUT_S, min(MAX_TUNNEL_TIMEOUT_S, val))
+
+
+#: 2.3.89 (OPS security read §2): the largest answer the tunnel relays (a full-res video fits); a bigger one is a
+#: 502 and the read stops at the cap, so a runaway local answer can not fill the node's memory.
+TUNNEL_MAX_RESPONSE_BYTES = 512 * 1024 * 1024
+
+
+class _TooLarge(Exception):
+    pass
+
+
+def _read_capped(chunks) -> bytes:
+    out = bytearray()
+    for chunk in chunks:
+        out += chunk
+        if len(out) > TUNNEL_MAX_RESPONSE_BYTES:
+            raise _TooLarge()
+    return bytes(out)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """2.3.89: the tunnel answers with the redirect itself; it never follows one (to any host)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def make_http_request(method: str, path: str, headers: dict, body_b64: str,
@@ -108,20 +152,19 @@ def make_http_request(method: str, path: str, headers: dict, body_b64: str,
     _httpx = get_httpx_module()
     if HTTP_BACKEND == "httpx" and _httpx is not None:
         try:
-            with _httpx.Client(timeout=budget) as client:
-                resp = client.request(
-                    method=method,
-                    url=url,
-                    headers=safe_headers,
-                    content=body_bytes,
-                )
-                resp_body_b64 = base64.b64encode(resp.content).decode("ascii")
-                resp_headers = dict(resp.headers)
-                return {
-                    "status": resp.status_code,
-                    "headers": resp_headers,
-                    "body": resp_body_b64,
-                }
+            with _httpx.Client(timeout=budget, follow_redirects=False) as client:
+                with client.stream(method, url, headers=safe_headers, content=body_bytes,
+                                   follow_redirects=False) as resp:
+                    content = _read_capped(resp.iter_bytes())
+                    return {
+                        "status": resp.status_code,
+                        "headers": dict(resp.headers),
+                        "body": base64.b64encode(content).decode("ascii"),
+                    }
+        except _TooLarge:
+            diag.warning("[Comcon] tunnel answer over %d bytes refused: %s %s", TUNNEL_MAX_RESPONSE_BYTES, method,
+                         path.split("?", 1)[0])
+            return {"status": 502, "headers": {}, "body": ""}
         except Exception as exc:
             diag.warning("[Comcon] httpx tunnel error: %s", exc)
             return {"status": 502, "headers": {}, "body": ""}
@@ -134,8 +177,10 @@ def make_http_request(method: str, path: str, headers: dict, body_b64: str,
             headers=safe_headers,
             method=method,
         )
-        with urllib.request.urlopen(req, timeout=budget) as resp:
-            resp_body = resp.read()
+        with _NO_REDIRECT_OPENER.open(req, timeout=budget) as resp:
+            resp_body = resp.read(TUNNEL_MAX_RESPONSE_BYTES + 1)
+            if len(resp_body) > TUNNEL_MAX_RESPONSE_BYTES:
+                raise _TooLarge()
             resp_body_b64 = base64.b64encode(resp_body).decode("ascii")
             resp_headers = dict(resp.headers)
             return {
@@ -143,8 +188,12 @@ def make_http_request(method: str, path: str, headers: dict, body_b64: str,
                 "headers": resp_headers,
                 "body": resp_body_b64,
             }
+    except _TooLarge:
+        diag.warning("[Comcon] tunnel answer over %d bytes refused: %s %s", TUNNEL_MAX_RESPONSE_BYTES, method,
+                     path.split("?", 1)[0])
+        return {"status": 502, "headers": {}, "body": ""}
     except urllib.error.HTTPError as exc:
-        body = exc.read() if exc.fp else b""
+        body = exc.read(TUNNEL_MAX_RESPONSE_BYTES) if exc.fp else b""
         return {
             "status": exc.code,
             "headers": dict(exc.headers) if exc.headers else {},

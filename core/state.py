@@ -82,7 +82,7 @@ __all__ = [
 # Version + logger
 # ---------------------------------------------------------------------------
 
-COMCON_VERSION = "2.3.88"
+COMCON_VERSION = "2.3.89"
 
 diag = logging.getLogger("comcon_node")
 
@@ -299,9 +299,18 @@ worker_hostname: str = ""
 # The two copies are duplicated ON PURPOSE (comcon-node ships to worker boxes
 # without the backend package, so neither can import the other).
 #
-# The leading "$|\?" allows the ComfyUI index root
-# ("/" and "/?tt=...") so the editor live-render tab can load it.
-_TUNNEL_PATH_CORE = r'$|\?|api/|extensions/|view(\?|$)|ws(\?|$)|comfyui/|upload/'
+# 2.3.89 (Comfy registry review; ONE exact list): every ComfyUI request the backend or the dashboard
+# sends through the tunnel, read from live code on 2026-12-03 -- the gallery / editor / reference reads (GET + the
+# presence HEAD of /view), the editor + chain image upload, the generation-time history read. Nothing else crosses:
+# the old prefixes (/, /?, extensions/, ws, comfyui/, upload/, the rest of api/) were allowed and never sent.
+# TUNNEL_EXACT is the ONE list (methods + path); _TUNNEL_PATH_CORE is its path half, the literal the backend master
+# mirrors byte for byte (a repo check compares them), pinned equal to the list by tests/test_security_2389_tunnel.py.
+TUNNEL_EXACT = (
+    (("GET", "HEAD"), r'view(\?|$)'),
+    (("POST",), r'api/upload/image$'),
+    (("GET",), r'api/history\?max_items=\d{1,3}$'),
+)
+_TUNNEL_PATH_CORE = r'view(\?|$)|api/upload/image$|api/history\?max_items=\d{1,3}$'
 
 # The node's OWN /comcon/* routes that the backend relays over the control
 # WebSocket (tunnel_http). This tuple is the node-side MIRROR of the backend

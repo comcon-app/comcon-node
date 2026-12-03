@@ -475,6 +475,31 @@ def _scrub_paths(obj: object) -> object:
     return obj
 
 
+_UPLOAD_FLAGS = ("image_upload", "audio_upload", "video_upload")
+
+
+def _without_upload_lists(obj: object) -> object:
+    """An input spec whose options carry an upload flag (LoadImage and friends) lists the files in ComfyUI's INPUT
+    folder: that list is emptied (2.3.89, the user's own file names never leave the machine). Both combo formats:
+    [[files...], {"image_upload": true}] and ["COMBO", {"options": [files...], "image_upload": true}]."""
+    if isinstance(obj, dict):
+        return {k: _without_upload_lists(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        if len(obj) >= 2 and isinstance(obj[1], dict) and any(obj[1].get(f) is True for f in _UPLOAD_FLAGS):
+            opts = dict(obj[1])
+            if isinstance(opts.get("options"), list):
+                opts["options"] = []
+            first = [] if isinstance(obj[0], list) else obj[0]
+            return [first, opts] + list(obj[2:])
+        return [_without_upload_lists(x) for x in obj]
+    return obj
+
+
+def scrub_object_info(obj: object) -> object:
+    """THE scrub of the node registry before it is sent: absolute paths out, input-folder file names out."""
+    return _without_upload_lists(_scrub_paths(obj))
+
+
 def _canonicalize_for_hash(obj: object) -> object:
     """Return a copy of object_info with volatile widget `default` values dropped.
 
@@ -573,7 +598,7 @@ def sync_object_info(
 
             # Strip absolute filesystem paths BEFORE hashing
             # and BEFORE POST so machine-identifying paths never reach the server.
-            oi = _scrub_paths(oi)
+            oi = scrub_object_info(oi)
 
             # Hash the schema-only projection (volatile widget defaults dropped)
             # so an unchanged registry produces a stable hash across reads. See

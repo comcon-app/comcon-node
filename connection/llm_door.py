@@ -67,7 +67,9 @@ SECURITY POSTURE:
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
+import re
 import socket
 import threading
 import time
@@ -183,6 +185,118 @@ def is_llm_method_allowed(method) -> bool:
 # and the optional API key (SSOT; no backend state).
 # ---------------------------------------------------------------------------
 
+_LOOPBACK_LLM_HOSTS = ("127.0.0.1", "localhost", "::1")
+_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
+def plain_llm_host(value) -> "str | None":
+    """`value` as a bare host name or IP address (lower case), else None: no
+    scheme, port, path, query, fragment or user part."""
+    if not isinstance(value, str) or not value or len(value) > 253:
+        return None
+    text = value[1:-1] if value.startswith("[") and value.endswith("]") and ":" in value else value
+    if "%" in text:
+        return None
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        pass
+    labels = text.split(".")
+    if text != value or not all(_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        return None
+    # "127.1", "2130706433" or "0x7f.1" are addresses to the resolver, not names
+    if re.fullmatch(r"[0-9]+|0[xX][0-9a-fA-F]*", labels[-1]):
+        return None
+    return text.lower()
+
+
+#: never a model server, even when listed: cloud metadata services (AWS / GCP / Azure / Alibaba)
+_METADATA_ADDRS = frozenset({"169.254.169.254", "fd00:ec2::254", "100.100.100.200"})
+
+
+def _never_dial(addr: str) -> bool:
+    """An address no model server may have: link-local (incl. cloud metadata), unspecified, multicast."""
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return True
+    return ip.is_link_local or ip.is_unspecified or ip.is_multicast or str(ip) in _METADATA_ADDRS
+
+
+def _dialable(host: str) -> bool:
+    """`host` (plain) and every address it resolves to may be dialled. A name that does not resolve is not."""
+    try:
+        ipaddress.ip_address(host)
+        return not _never_dial(host)
+    except ValueError:
+        pass
+    try:
+        addrs = {info[4][0] for info in socket.getaddrinfo(host, None)}
+    except (OSError, UnicodeError):
+        diag.error("[Comcon] LLM host %r does not resolve", host)
+        return False
+    return bool(addrs) and not any(_never_dial(a) for a in addrs)
+
+
+def clean_allowed_hosts(rows) -> "tuple[list, list]":
+    """(the plain hosts, in order and without repeats; the rows refused). The owner's list as the panel saves it."""
+    good: list = []
+    bad: list = []
+    for row in rows if isinstance(rows, list) else []:
+        text = row.strip() if isinstance(row, str) else ""
+        host = plain_llm_host(text)
+        if host is None or (_is_ip(host) and _never_dial(host)):
+            bad.append(text if isinstance(row, str) else repr(row))
+        elif host not in good:
+            good.append(host)
+    return good, bad
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def allowed_hosts_list(cfg: dict) -> list:
+    return clean_allowed_hosts(cfg.get("llm_allowed_hosts"))[0]
+
+
+def llm_host_allowed(host: str, cfg: dict) -> bool:
+    """This computer, or a host the owner added in this machine's own config
+    (``llm_allowed_hosts``, or the host of ``LOCAL_LLM_BASE_URL``)."""
+    allowed = set(_LOOPBACK_LLM_HOSTS)
+    rows = cfg.get("llm_allowed_hosts")
+    if isinstance(rows, list):
+        allowed.update(h for h in map(plain_llm_host, rows) if h)
+    local = cfg.get("LOCAL_LLM_BASE_URL")
+    if isinstance(local, str):
+        try:
+            own = plain_llm_host(urllib.parse.urlsplit(local.strip()).hostname)
+        except ValueError:
+            own = None
+        if own:
+            allowed.add(own)
+    return host in allowed
+
+
+#: 2.3.89: the answer for a model server this worker refuses (not plain / not on its list / link-local); the backend
+#: names it to the user (backend/core/comi_llm_tunnel.LLM_HOST_REFUSED_STATUS, the same number)
+LLM_HOST_REFUSED_STATUS = 421
+
+
+def _configured_host_refused() -> bool:
+    """A model server came from the server (llm_host) and this worker refuses it."""
+    cfg = load_config()
+    llm_host = cfg.get("llm_host")
+    if not (isinstance(llm_host, str) and llm_host.strip() and cfg.get("llm_port") is not None):
+        return False
+    host = plain_llm_host(llm_host.strip())
+    return host is None or not llm_host_allowed(host, cfg) or not _dialable(host)
+
+
 def _resolve_llm_base_url():
     """Return the pinned LLM base URL (trailing slash stripped), or None.
 
@@ -200,8 +314,13 @@ def _resolve_llm_base_url():
             port = int(llm_port)
         except (TypeError, ValueError):
             port = None
-        if port and 1 <= port <= 65535:
-            raw = "http://%s:%d" % (llm_host.strip(), port)
+        host = plain_llm_host(llm_host.strip())
+        if host is None or not llm_host_allowed(host, cfg) or not _dialable(host):
+            diag.error("[Comcon] LLM host refused (not a host name or IP address allowed on "
+                       "this computer): %r", llm_host)
+            raw = None
+        elif port and 1 <= port <= 65535:
+            raw = "http://%s:%d" % ("[%s]" % host if ":" in host else host, port)
         else:
             raw = None
     else:
@@ -649,6 +768,8 @@ def _make_llm_request(method, path, headers, body_b64, deadline, inflight: _Infl
         return _shaped(501 if path == LLM_LOADED_PATH else 502,
                        "httpx backend required for the LLM door")
 
+    if _configured_host_refused():
+        return _shaped(LLM_HOST_REFUSED_STATUS, "model server not allowed on this worker")
     base_url = _resolve_llm_base_url()
     if base_url is None:
         return _shaped(502, "LOCAL_LLM_BASE_URL is not a valid http/https URL")

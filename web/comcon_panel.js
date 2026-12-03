@@ -2,18 +2,18 @@
  * Comcon — ComfyUI Extension
  * ===========================
  * Injects a Comcon button into the ComfyUI sidebar (after Templates).
- * Clicking the Comcon icon opens a full-screen overlay containing
- * the Comcon dashboard as an iframe. Also POSTs /comcon/reconnect to wake
- * the backend state machine from DORMANT mode.
+ * Clicking the Comcon icon opens a small overlay: the pairing box while this browser is not paired (2.3.89),
+ * the sign-in form while the worker is signed out, else the Comcon card (Open dashboard in a new tab, pairing,
+ * the model servers this worker may use). Nothing is framed. Also POSTs /comcon/reconnect to wake the
+ * backend state machine from DORMANT mode.
  *
  * Icon: official Comcon C-mark (steel-blue gradient, same path as favicon.svg).
  *
  * Architecture (future-proof):
  *   comcon_config.json (in AppData)  →  server_url  (ws://host:port/...)
  *        ↓  api_routes.py derives dashboard_url
- *   GET /comcon/status  →  { dashboard_url: "http://host:port" }
- *        ↓  this file loads
- *   iframe src = dashboard_url
+ *   GET /comcon/status  →  { dashboard_url: "http://host:port" }   (401 until this browser is paired)
+ *   GET /comcon/open-dashboard  →  the node opens the dashboard, signed in, in this computer's browser
  *
  * Config lives in platform AppData (survives reinstall/update):
  *   Win: %APPDATA%/Comcon/  |  Mac: ~/Library/Application Support/Comcon/  |  Linux: ~/.config/Comcon/
@@ -25,7 +25,7 @@
 
 import { app } from "../../scripts/app.js";
 import { comconLog } from "./comcon_log.js";
-import { DEFAULT_DASHBOARD_ORIGIN, isAllowedDashboardFrameUrl, isAllowedDashboardOrigin } from "./dashboard_origin.js";
+import { DEFAULT_DASHBOARD_ORIGIN } from "./dashboard_origin.js";
 
 // ---------------------------------------------------------------------------
 // Comcon C-mark logo — official favicon path, steel-blue gradient fill
@@ -69,6 +69,38 @@ let _injected        = false;
 let _telemetryEnabled = true;  // default, updated from status
 let _statusInterval  = null;   // setInterval handle for fetchStatus polling
 let _welcomeShown    = false;  // prevent repeat auto-open per page load
+let _paired          = null;   // 2.3.89: null = unknown, false = /comcon/status answered 401 (pairing_required)
+let _wasPaired       = false;  // this page was paired before (the session ended since: P16)
+let _pairShown       = false;  // auto-open the pairing box once per page load
+
+// 2.3.89 pairing + model-server words (approved 2026-12-03).
+const PAIR_COPY = {
+    title:      "Pair this browser",                                                              // P2
+    body:       "Type the pairing code from the terminal window ComfyUI was started from.",       // P3
+    placeholder: "ABCD-EFGH",                                                                     // P4
+    button:     "Pair",                                                                           // P5
+    why:        "So only someone at this computer can control Comcon.",                           // P6
+    noTerminal: "No terminal window? The code is also in the file comcon-pairing-code.txt in the Comcon data folder. The setup guide says where that folder is.", // P7
+    wrong:      "That code did not match. Check the terminal window and try again.",              // P8
+    expired:    "That code has expired. A new code is in the terminal window.",                   // P9
+    renewed:    "Too many wrong codes. A new code is in the terminal window.",                    // P10
+    locked:     "Too many wrong codes. Restart ComfyUI to get a new code.",                       // P11
+    wait:       "Please wait a moment, then try again.",                                          // P12
+    paired:     "This browser is paired.",                                                        // P13
+    unpair:     "Unpair this browser",                                                            // P14
+    another:    "Pair another browser",                                                           // P15
+    newCode:    "A new code is in the terminal window.",                                          // P15
+    ended:      "Pair this browser again to keep using Comcon here.",                             // P16
+};
+const PAIR_ERROR = { wrong: PAIR_COPY.wrong, expired: PAIR_COPY.expired, renewed: PAIR_COPY.renewed,
+                     locked: PAIR_COPY.locked, wait: PAIR_COPY.wait, no_code: PAIR_COPY.expired };
+const LLM_HOSTS_COPY = {
+    label:  "Model servers on your network",                                                      // P17
+    help:   "Comi may use a model server on this computer. To use one on another computer, add its address here.", // P18
+    field:  "One address per line, for example 192.168.0.20",                                    // P19
+    save:   "Save",                                                                               // P20
+    refused: "Enter only a host name or IP address, without http:// or a port.",                  // P21
+};
 const WELCOME_SEEN_KEY = "comcon_welcome_seen";
 
 // Browser storage can be blocked (private window, policy): then the overlay
@@ -86,7 +118,8 @@ const STATE_EXPIRED    = "expired";
 const STATE_LOGIN      = "login";
 const STATE_REGISTER   = "register";
 const STATE_LOADING    = "loading";
-const STATE_DASHBOARD  = "dashboard";
+const STATE_HOME       = "home";       // signed in + paired: the Comcon card
+const STATE_PAIR       = "pair";       // 2.3.89: this browser is not paired
 const STATE_ERROR      = "error";
 const STATE_VERIFY     = "verify";
 const STATE_REMOTE     = "remote";
@@ -105,6 +138,13 @@ function isIpHost(hostname) {
 async function fetchStatus() {
     try {
         const r = await fetch("/comcon/status");
+        if (r.status === 401) {
+            // 2.3.89: every panel route needs this browser's pairing session first.
+            _paired = false;
+            if (_overlayEl && _currentState !== STATE_PAIR) renderOverlayState(STATE_PAIR);
+            updateStatusDot();
+            return false;
+        }
         if (!r.ok) {
             // A 403 with {"policy":"PAGE"} is not "not responding" -- this page was opened
             // through a name the node cannot trust (e.g. a hostname: DNS-rebinding
@@ -132,6 +172,8 @@ async function fetchStatus() {
             return false;
         }
         const d = await r.json();
+        _paired = true;
+        _wasPaired = true;
         _dashboardUrl    = d.dashboard_url    || "";
         _connected       = d.connected        || false;
         _connectionDetail = d.connection_detail || "";
@@ -271,28 +313,6 @@ function injectStyles() {
         @keyframes cc-slide-in {
             from { transform: translateX(-100%); }
             to   { transform: translateX(0); }
-        }
-        /* ── Overlay — full-screen (dashboard iframe) ────────── */
-        .cc-overlay--fullscreen {
-            width: 100%;
-            height: 100%;
-            inset: 0;
-            border-left: none;
-            box-shadow: none;
-            background: #0d0d0d;
-            animation: cc-fadein 0.12s ease;
-        }
-        @keyframes cc-fadein { from { opacity: 0; } to { opacity: 1; } }
-
-        /* ── iframe (fills entire overlay) ───────────────────── */
-        .cc-frame {
-            position: absolute;
-            inset: 0;
-            border: none;
-            width: 100%;
-            height: 100%;
-            display: block;
-            background: #0d0d0d;
         }
         /* ── Error / not-configured state ────────────────────── */
         .cc-error {
@@ -706,10 +726,6 @@ function buildLoadingState(text = "Connecting to Comcon…") {
 function renderOverlayState(nextState, opts = {}) {
     if (!_overlayEl) return;
 
-    if (_currentState === STATE_DASHBOARD && nextState !== STATE_DASHBOARD) {
-        _overlayEl.classList.remove("cc-overlay--fullscreen");
-    }
-
     while (_overlayEl.firstChild) _overlayEl.removeChild(_overlayEl.firstChild);
 
     switch (nextState) {
@@ -731,21 +747,12 @@ function renderOverlayState(nextState, opts = {}) {
         case STATE_LOADING:
             _overlayEl.appendChild(buildLoadingState(opts && opts.text));
             break;
-        case STATE_DASHBOARD: {
-            // Frame only the Comcon dashboard over https (dashboard_origin.js).
-            if (!isAllowedDashboardFrameUrl(opts.iframeUrl, _dashboardUrl)) {
-                comconLog.diag("refusing to frame a non-dashboard URL");
-                _overlayEl.appendChild(buildNetworkErrorState("An error occurred."));
-                break;
-            }
-            _overlayEl.classList.add("cc-overlay--fullscreen");
-            const iframe = document.createElement("iframe");
-            iframe.className = "cc-frame";
-            iframe.src = opts.iframeUrl;
-            iframe.allow = "clipboard-write; clipboard-read";
-            _overlayEl.appendChild(iframe);
+        case STATE_HOME:
+            _overlayEl.appendChild(buildHomeState(opts));
             break;
-        }
+        case STATE_PAIR:
+            _overlayEl.appendChild(buildPairState(opts));
+            break;
         case STATE_REMOTE:
             _overlayEl.appendChild(buildRemoteState(opts && opts.url));
             break;
@@ -761,49 +768,26 @@ function showLoginForm(tab) {
     renderOverlayState(tab === "register" ? STATE_REGISTER : STATE_LOGIN);
 }
 
-// The hosts the dashboard allows as a frame parent (its frame-ancestors).
-function isFrameableHost(hostname) {
-    return hostname === "localhost" || hostname === "127.0.0.1";
+// 2.3.89: the dashboard is never framed here. The node opens it, signed in, in this computer's browser
+// (GET /comcon/open-dashboard keeps the one-time sign-in link out of this page); a machine without a browser
+// the node can open gets the plain dashboard in a new tab from here.
+async function openDashboardTab() {
+    let status = null;
+    try {
+        const r = await fetch("/comcon/open-dashboard");
+        if (r.status === 401) { _paired = false; renderOverlayState(STATE_PAIR); return; }
+        status = (await r.json()).status;
+    } catch (_) { status = null; }
+    if (status !== "opened" && status !== "opened_plain" && status !== "opened_login") {
+        window.open(_dashboardUrl || `${DEFAULT_DASHBOARD_ORIGIN}/dashboard`, "_blank", "noopener,noreferrer");
+    }
+    closeOverlay();
 }
 
-// The one reading of /comcon/iframe-url's answer.
-function showDashboardAnswer(data) {
-    if (data.reason === "jwt_expired") {
-        renderOverlayState(STATE_EXPIRED);
-        return;
-    }
-    if (data.reason === "no_jwt") {
-        renderOverlayState(STATE_WELCOME);
-        return;
-    }
-    if (data.fallback === true && data.reason === "fetch_error") {
-        renderOverlayState(STATE_ERROR, { message: "Comcon servers are unreachable. Check your internet connection and try again." });
-        return;
-    }
-    if (data.reason === "not_local" && !isFrameableHost(window.location.hostname)) {
-        // ComfyUI opened by a network address: the dashboard refuses to be framed there (blank panel).
-        renderOverlayState(STATE_REMOTE, { url: data.url });
-        return;
-    }
-    renderOverlayState(STATE_DASHBOARD, { iframeUrl: data.url });
-}
-
+// After a sign-in in this panel: the Comcon card (its Open dashboard opens the new tab).
 async function _transitionToDashboard() {
     if (!_overlayEl) return;
-    try {
-        const resp = await fetch("/comcon/iframe-url");
-        const data = await resp.json();
-
-        showDashboardAnswer(data);
-    } catch (_) {
-        if (_dashboardUrl) {
-            renderOverlayState(STATE_DASHBOARD, { iframeUrl: _dashboardUrl });
-        } else {
-            while (_overlayEl.firstChild) _overlayEl.removeChild(_overlayEl.firstChild);
-            _overlayEl.appendChild(buildErrorState());
-            _currentState = null;
-        }
-    }
+    renderOverlayState(STATE_HOME);
 }
 
 async function openOverlay() {
@@ -818,28 +802,19 @@ async function openOverlay() {
     overlay._onKey = onKey;
     document.addEventListener("keydown", onKey);
 
-    // Only accept messages whose origin matches the dashboard
-    // iframe (https://comcon.run by default, or whatever server_url points at).
-    // Without this gate, any iframed page could trigger comcon:logout and wipe
-    // the worker's stored cloud_token / JWT.
-    const onMsg = async (e) => {
-        if (!isAllowedDashboardOrigin(e.origin, _dashboardUrl)) return;
-        if (e.data?.type === "comcon:close") closeOverlay();
-        if (e.data?.type === "comcon:logout") {
-            try { await fetch("/comcon/auth/logout", { method: "POST" }); } catch (_) {}
-            _loggedIn = false;
-            closeOverlay();
-            await fetchStatus();
-        }
-    };
-    overlay._onMsg = onMsg;
-    window.addEventListener("message", onMsg);
-
     document.body.appendChild(overlay);
     document.getElementById("cc-btn")?.classList.add("cc-active");
 
     fetch("/comcon/reconnect", { method: "POST" }).catch(() => {});
-    if (await fetchStatus() === false) return;
+    await showForCurrentState();
+}
+
+// The one choice of what the open overlay shows: the pairing box, the sign-in states, else the Comcon card.
+async function showForCurrentState() {
+    if (await fetchStatus() === false) {
+        if (_paired === false && _currentState !== STATE_PAIR) renderOverlayState(STATE_PAIR);
+        return;
+    }
 
     if (!_loggedIn) {
         try {
@@ -855,28 +830,12 @@ async function openOverlay() {
         return;
     }
 
-    renderOverlayState(STATE_LOADING);
-
-    try {
-        const resp = await fetch("/comcon/iframe-url");
-        const data = await resp.json();
-
-        showDashboardAnswer(data);
-    } catch (_) {
-        if (_dashboardUrl) {
-            renderOverlayState(STATE_DASHBOARD, { iframeUrl: _dashboardUrl });
-        } else {
-            while (_overlayEl.firstChild) _overlayEl.removeChild(_overlayEl.firstChild);
-            _overlayEl.appendChild(buildErrorState());
-            _currentState = null;
-        }
-    }
+    renderOverlayState(STATE_HOME);
 }
 
 function closeOverlay() {
     if (!_overlayEl) return;
     document.removeEventListener("keydown", _overlayEl._onKey);
-    window.removeEventListener("message", _overlayEl._onMsg);
     _overlayEl.remove();
     _overlayEl = null;
     _currentState = null;
@@ -1211,6 +1170,184 @@ function buildRemoteState(url) {
     return el;
 }
 
+// 2.3.89: the pairing box (POST /comcon/pair). The code is never in a page or an answer: only in the terminal.
+function buildPairState() {
+    const el = document.createElement("div");
+    el.className = "cc-auth-panel";
+    el.appendChild(_logoRow());
+
+    const title = document.createElement("div");
+    title.className = "cc-auth-headline";
+    title.textContent = PAIR_COPY.title;
+    el.appendChild(title);
+
+    if (_wasPaired) {
+        const ended = document.createElement("div");
+        ended.className = "cc-auth-body-text";
+        ended.textContent = PAIR_COPY.ended;
+        el.appendChild(ended);
+    }
+
+    const body = document.createElement("div");
+    body.className = "cc-auth-body-text";
+    body.textContent = PAIR_COPY.body;
+    el.appendChild(body);
+
+    const form = document.createElement("form");
+    form.className = "cc-auth-form";
+    const input = document.createElement("input");
+    input.className = "cc-auth-input";
+    input.type = "text";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.maxLength = 12;
+    input.placeholder = PAIR_COPY.placeholder;
+    input.setAttribute("aria-label", PAIR_COPY.title);
+    const error = document.createElement("div");
+    error.className = "cc-auth-error";
+    error.setAttribute("role", "alert");
+    error.style.display = "none";
+    const btn = document.createElement("button");
+    btn.type = "submit";
+    btn.className = "cc-btn-primary";
+    btn.textContent = PAIR_COPY.button;
+    form.append(input, error, btn);
+    el.appendChild(form);
+
+    form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        btn.disabled = true;
+        let why = "wrong";
+        try {
+            const r = await fetch("/comcon/pair", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ code: input.value }),
+            });
+            if (r.ok) {
+                _paired = true;
+                await showForCurrentState();
+                return;
+            }
+            try { why = (await r.json()).error || "wrong"; } catch (_) { why = "wrong"; }
+        } catch (_) {
+            why = "wrong";
+        }
+        btn.disabled = false;
+        input.value = "";
+        error.textContent = PAIR_ERROR[why] || PAIR_COPY.wrong;
+        error.style.display = "block";
+        input.focus();
+    });
+
+    const why = document.createElement("div");
+    why.className = "cc-auth-note";
+    why.textContent = PAIR_COPY.why;
+    el.appendChild(why);
+
+    const hint = document.createElement("div");
+    hint.className = "cc-auth-note";
+    hint.textContent = PAIR_COPY.noTerminal;
+    el.appendChild(hint);
+
+    setTimeout(() => input.focus(), 0);
+    return el;
+}
+
+// Signed in + paired: Open dashboard (a new tab, through the node), this browser's pairing, and the model
+// servers this worker may dial (GET/POST /comcon/llm-hosts; the server's choice must be on this list).
+function buildHomeState() {
+    const el = document.createElement("div");
+    el.className = "cc-auth-panel";
+    el.appendChild(_logoRow());
+
+    const open = document.createElement("button");
+    open.className = "cc-btn-primary";
+    open.textContent = "Open dashboard";
+    open.addEventListener("click", () => { void openDashboardTab(); });
+    el.appendChild(open);
+
+    const paired = document.createElement("div");
+    paired.className = "cc-auth-body-text";
+    paired.textContent = PAIR_COPY.paired;
+    el.appendChild(paired);
+
+    const unpair = document.createElement("button");
+    unpair.className = "cc-btn-secondary";
+    unpair.textContent = PAIR_COPY.unpair;
+    unpair.addEventListener("click", async () => {
+        try { await fetch("/comcon/unpair", { method: "POST" }); } catch (_) {}
+        _paired = false;
+        _wasPaired = false;
+        renderOverlayState(STATE_PAIR);
+    });
+    el.appendChild(unpair);
+
+    const another = document.createElement("button");
+    another.className = "cc-btn-secondary";
+    another.textContent = PAIR_COPY.another;
+    const newCode = document.createElement("div");
+    newCode.className = "cc-auth-note";
+    newCode.style.display = "none";
+    newCode.textContent = PAIR_COPY.newCode;
+    another.addEventListener("click", async () => {
+        try {
+            const r = await fetch("/comcon/pair/new-code", { method: "POST" });
+            if (r.ok) newCode.style.display = "block";
+        } catch (_) {}
+    });
+    el.append(another, newCode);
+
+    const label = document.createElement("div");
+    label.className = "cc-auth-headline";
+    label.textContent = LLM_HOSTS_COPY.label;
+    const help = document.createElement("div");
+    help.className = "cc-auth-note";
+    help.textContent = LLM_HOSTS_COPY.help;
+    const hosts = document.createElement("textarea");
+    hosts.className = "cc-auth-input";
+    hosts.rows = 3;
+    hosts.spellcheck = false;
+    hosts.placeholder = LLM_HOSTS_COPY.field;
+    hosts.setAttribute("aria-label", LLM_HOSTS_COPY.label);
+    const refused = document.createElement("div");
+    refused.className = "cc-auth-error";
+    refused.setAttribute("role", "alert");
+    refused.style.display = "none";
+    refused.textContent = LLM_HOSTS_COPY.refused;
+    const save = document.createElement("button");
+    save.className = "cc-btn-secondary";
+    save.textContent = LLM_HOSTS_COPY.save;
+    save.addEventListener("click", async () => {
+        save.disabled = true;
+        refused.style.display = "none";
+        try {
+            const r = await fetch("/comcon/llm-hosts", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ hosts: hosts.value.split("\n").map((h) => h.trim()).filter(Boolean) }),
+            });
+            const d = await r.json();
+            if (r.ok && Array.isArray(d.hosts)) hosts.value = d.hosts.join("\n");
+            else refused.style.display = "block";
+        } catch (_) {
+            refused.style.display = "block";
+        }
+        save.disabled = false;
+    });
+    el.append(label, help, hosts, refused, save);
+    fetch("/comcon/llm-hosts").then((r) => (r.ok ? r.json() : null)).then((d) => {
+        if (d && Array.isArray(d.hosts)) hosts.value = d.hosts.join("\n");
+    }).catch(() => {});
+
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "cc-btn-secondary";
+    closeBtn.textContent = "Close";
+    closeBtn.addEventListener("click", () => closeOverlay());
+    el.appendChild(closeBtn);
+    return el;
+}
+
 function buildErrorState() {
     const wrap = document.createElement("div");
     wrap.className = "cc-error";
@@ -1361,6 +1498,16 @@ app.registerExtension({
                     }
                 }
             }, 250);
+        }
+
+        // 2.3.89: an unpaired browser gets the pairing box once per page load (the panel and workflow sync
+        // need it; jobs keep running without it).
+        if (_paired === false && !_pairShown) {
+            _pairShown = true;
+            setTimeout(() => {
+                if (!_overlayEl) openOverlay();
+            }, 800);
+            return;
         }
 
         // Auto-open the welcome overlay ONCE per browser while not signed in, so a

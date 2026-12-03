@@ -195,8 +195,7 @@ BOOT_NET_WAIT_MAX_S = 90.0
 BOOT_NET_POLL_S = 3.0
 BOOT_NET_WAIT_ENV = "COMCON_BOOT_NET_WAIT_S"   # override (0 = skip); tests set 0
 DEFAULT_SERVER_URL = "https://comcon.run"
-# The Defender cloud endpoint SAC's reputation re-check needs.
-MICROSOFT_PROBE = ("wdcp.microsoft.com", 443)
+# 2.3.89: the node contacts no third party after a reboot -- only its own Comcon server.
 
 
 def boot_net_wait_budget() -> float:

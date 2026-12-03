@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 PREFIX = "[Comcon]"
 APPROVED_2026_10_08 = "founder 2026-10-08"
+APPROVED_2026_12_03 = "founder 2026-12-03"   # node 2.3.89 PAIRING_CODE
 
 # Entries moved VERBATIM from reviewed text that predates the one
 # prefix (boxes and the separate-process helpers). Frozen as-is; they are the
@@ -73,6 +74,11 @@ class Msg:
 _BOX = "=" * 74
 
 _ENTRIES = (
+    # node 2.3.89 pairing (core/pairing.py): written ONLY to the original terminal fd + an owner-only file, never
+    # through console.user / logging (ComfyUI serves its log without a login at /internal/logs).
+    Msg("PAIRING_CODE", "info", "user",
+        "[Comcon] Pairing code: {code} (works for 10 minutes). Type it in the Comcon panel in ComfyUI to pair "
+        "this browser.", approved=APPROVED_2026_12_03),
     Msg("CONNECTED_TELEMETRY_OFF", "info", "user",
         '[Comcon] Connected to {server}. Usage analytics is off. To help improve '
         'Comcon, turn it on in Comcon Settings → Privacy → '

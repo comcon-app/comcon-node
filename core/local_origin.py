@@ -315,21 +315,6 @@ def in_container() -> bool:
     return _in_container_from(cgroup=_read_text("/proc/1/cgroup"), mountinfo=_read_text("/proc/self/mountinfo"))
 
 
-def container_gateway() -> Optional[str]:
-    """The container's default gateway (the docker host side of the bridge),
-    from /proc/net/route. None outside Linux or with no default route."""
-    try:
-        with open("/proc/net/route", "r", encoding="utf-8", errors="replace") as f:
-            next(f, None)
-            for line in f:
-                parts = line.split()
-                if len(parts) >= 3 and parts[1] == "00000000" and parts[2] != "00000000":
-                    return socket.inet_ntoa(bytes.fromhex(parts[2])[::-1])
-    except (OSError, ValueError):
-        return None
-    return None
-
-
 def is_token_request(request: Any, port: int) -> bool:
     """TOKEN level (see module doc)."""
     try:
@@ -350,8 +335,6 @@ def is_page_request(
     port: int,
     *,
     is_local_addr: Callable[[str], bool] = is_local_addr,
-    in_container: bool | None = None,
-    gateway: Optional[str] = None,
 ) -> bool:
     """PAGE level (see module doc). The Host PORT is free (a remapped Docker
     port is still the page); the Host NAME must be this machine."""
@@ -359,8 +342,6 @@ def is_page_request(
         headers = getattr(request, "headers", None) or {}
         if _refused_by_headers(headers, require_fetch_metadata=False, allow_user_navigation=True):
             return False
-        container = globals()["in_container"]() if in_container is None else in_container
-        gw = (gateway if gateway is not None else container_gateway()) if container else None
         parsed = parse_host(_header(headers, "Host"))
         if parsed is None:
             return False
@@ -373,14 +354,12 @@ def is_page_request(
                 return False  # a DNS name: rebinding (evil.example -> 127.0.0.1)
             if host_ip.is_unspecified:
                 return False  # 0.0.0.0 / :: is not a page origin (browsers block it too)
-            if not (local(name) or (gw is not None and name == gw)):
+            if not local(name):
                 return False
         peer = (getattr(request, "remote", None) or "").strip()
         if not peer:
             return False
-        if local(peer):
-            return True
-        return gw is not None and peer == gw
+        return bool(local(peer))
     except Exception:
         diag.warning("[Comcon] page check could not parse the request; refusing", exc_info=True)
         return False

@@ -1,6 +1,6 @@
 [project]
 name = "comcon-node"
-version = "2.3.88"
+version = "2.3.89"
 description = "Run and watch your ComfyUI from the Comcon web dashboard and your phone."
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
@@ -11,6 +11,7 @@ dependencies = [
     "httpx>=0.25.0",
 ]
 
+# The GitHub org and PublisherId are permanent once
 [project.urls]
 Repository = "https://github.com/comcon-app/comcon-node"
 Homepage = "https://comcon.run"

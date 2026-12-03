@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Comcon contributors
+"""THE pairing secret of the Comcon panel (node 2.3.89, Comfy registry review of 2.3.88).
+
+Every PAGE and TOKEN_PAGE route (core/route_policy.py) answers only a browser that holds a pairing session; the
+header and peer checks in front of it stay as CSRF protection, they are not the secret (a program on this machine,
+or any client of a published container port, can send any header).
+
+THE CODE
+  * 8 characters from an alphabet without look-alikes, made with `secrets`, single use, valid CODE_TTL_S.
+  * Written ONLY to the terminal ComfyUI was started from, through the ORIGINAL file descriptor, and to an owner-only
+    file in the data dir. NEVER through print / logging: ComfyUI wraps sys.stdout / sys.stderr and serves the last 300
+    lines WITHOUT a login at /internal/logs, /internal/logs/raw and the WS log stream, on the same port.
+  * The console words are the catalog entry PAIRING_CODE (core/console_messages.py); without that entry only the
+    file is written.
+  * Wrong tries: one try per TRY_GAP_S (a faster one waits and does not count); WRONG_LIMIT wrong tries -> a new code
+    (the old one stops), at most REISSUE_LIMIT new codes per start, then only a restart helps. The count is per
+    ComfyUI, not per caller (every client of a container arrives from the same gateway), and only requests that
+    passed the PAGE checks reach it (the PAIR route policy), so a web page on another site never counts.
+
+THE SESSION
+  * 32 random bytes in an HttpOnly, SameSite=Strict cookie on /comcon/, named with ComfyUI's port (cookies are not
+    port-isolated: another local server on another port gets it, but it is useless there).
+  * The node keeps only sha256(token) with the port, in an owner-only file, so a paired browser stays paired across
+    restarts; SESSION_IDLE_S without use ends it; at most MAX_SESSIONS (oldest dropped); Unpair deletes it here.
+STANDALONE of the turn: stdlib only.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+from typing import Any, Optional
+
+from .state import diag
+
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no I, O, 0, 1
+CODE_LEN = 8
+CODE_TTL_S = 600.0
+TRY_GAP_S = 1.0
+WRONG_LIMIT = 5
+REISSUE_LIMIT = 3
+SESSION_IDLE_S = 30 * 86400.0
+SESSION_TOUCH_S = 3600.0
+MAX_SESSIONS = 20
+COOKIE_PATH = "/comcon/"
+COOKIE_MAX_AGE_S = int(SESSION_IDLE_S)
+CODE_FILE = "comcon-pairing-code.txt"
+SESSIONS_FILE = "comcon_pair_sessions.json"
+CONSOLE_MSG_ID = "PAIRING_CODE"
+
+_lock = threading.Lock()
+_code: Optional[str] = None
+_code_expires = 0.0
+_wrong = 0
+_reissues = 0
+_locked = False
+_last_wrong_at = -1e18
+_sessions: Optional[dict] = None   # sha256 hex -> {"port": int, "last": float}
+_issued = False
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _port() -> int:
+    from .utils import get_comfyui_port
+    return int(get_comfyui_port())
+
+
+def _data_dir() -> str:
+    from . import config
+    return config.get_data_dir()
+
+
+def cookie_name(port: Optional[int] = None) -> str:
+    return "comcon_pair_%d" % (_port() if port is None else int(port))
+
+
+def _pretty(code: str) -> str:
+    return "%s-%s" % (code[:4], code[4:])
+
+
+def _normalise(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    text = "".join(ch for ch in value.upper() if ch not in " -\t")
+    return text if len(text) == CODE_LEN else None
+
+
+# --- writing the code (never through ComfyUI's log) ---------------------------------------------------------------
+def _line(pretty: str) -> Optional[str]:
+    """The approved console words (V-261 catalog), or None while they are not approved."""
+    try:
+        from . import console_messages as cm
+        if CONSOLE_MSG_ID not in cm.CATALOG:
+            return None
+        return cm.render(CONSOLE_MSG_ID, code=pretty)
+    except Exception:
+        diag.exception("[Comcon] pairing console line could not be rendered")
+        return None
+
+
+def _raw_write(data: bytes) -> None:
+    """The ORIGINAL stdout file descriptor: ComfyUI's log wrapper sits on sys.stdout, never on sys.__stdout__."""
+    stream = sys.__stdout__
+    if stream is None:
+        return
+    os.write(stream.fileno(), data)
+
+
+def _write_private(path: str, text: str) -> None:
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _emit(code: str) -> None:
+    pretty = _pretty(code)
+    try:
+        os.makedirs(_data_dir(), exist_ok=True)
+        _write_private(os.path.join(_data_dir(), CODE_FILE), pretty + "\n")
+    except OSError:
+        diag.exception("[Comcon] the pairing code file could not be written")
+    line = _line(pretty)
+    if line:
+        try:
+            _raw_write((line + "\n").encode("utf-8"))
+        except (OSError, ValueError):
+            diag.warning("[Comcon] the pairing code could not be written to the terminal (no terminal?)")
+    # never the code itself in a log record
+    diag.info("[Comcon] a new pairing code was issued (terminal and %s)", CODE_FILE)
+
+
+def _drop_code_file() -> None:
+    try:
+        os.remove(os.path.join(_data_dir(), CODE_FILE))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        diag.warning("[Comcon] the used pairing code file could not be removed", exc_info=True)
+
+
+def _new_code_locked() -> str:
+    global _code, _code_expires, _wrong, _issued
+    _issued = True
+    _code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
+    _code_expires = _now() + CODE_TTL_S
+    _wrong = 0
+    _emit(_code)
+    return _code
+
+
+def new_code() -> str:
+    """A fresh code (each ComfyUI start, and "Pair another browser" from a paired page)."""
+    with _lock:
+        return _new_code_locked()
+
+
+def _renew_locked() -> bool:
+    """A replacement code after too many wrong tries or an expired one; False when the per-start cap is used up."""
+    global _reissues, _locked, _code
+    if _reissues >= REISSUE_LIMIT:
+        _locked, _code = True, None
+        _drop_code_file()
+        return False
+    _reissues += 1
+    _new_code_locked()
+    return True
+
+
+# --- pairing ------------------------------------------------------------------------------------------------------
+def try_pair(value: Any) -> "tuple[Optional[str], str]":
+    """(session token, "ok") or (None, why): why in wrong / wait / expired / renewed / locked / no_code."""
+    global _code, _wrong, _last_wrong_at
+    with _lock:
+        now = _now()
+        if _locked:
+            return None, "locked"
+        if now - _last_wrong_at < TRY_GAP_S:
+            return None, "wait"
+        if _code is None:
+            return None, "no_code"
+        if now > _code_expires:
+            return (None, "expired") if _renew_locked() else (None, "locked")
+        given = _normalise(value)
+        if given is None or not hmac.compare_digest(given.encode("ascii", "replace"), _code.encode("ascii")):
+            _wrong += 1
+            _last_wrong_at = now
+            if _wrong >= WRONG_LIMIT:
+                return (None, "renewed") if _renew_locked() else (None, "locked")
+            return None, "wrong"
+        _code = None                       # single use
+        _drop_code_file()
+        token = secrets.token_urlsafe(32)
+        sessions = _load_locked()
+        sessions[_hash(token)] = {"port": _port(), "last": now}
+        while len(sessions) > MAX_SESSIONS:
+            sessions.pop(min(sessions, key=lambda k: sessions[k].get("last", 0)))
+        _save_locked()
+    diag.info("[Comcon] a browser was paired")
+    return token, "ok"
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def _sessions_path() -> str:
+    return os.path.join(_data_dir(), SESSIONS_FILE)
+
+
+def _load_locked() -> dict:
+    global _sessions
+    if _sessions is None:
+        try:
+            with open(_sessions_path(), "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            _sessions = {k: v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+        except FileNotFoundError:
+            _sessions = {}
+        except (OSError, ValueError):
+            diag.exception("[Comcon] pairing sessions unreadable; every browser must pair again")
+            _sessions = {}
+    return _sessions
+
+
+def _save_locked() -> None:
+    try:
+        os.makedirs(_data_dir(), exist_ok=True)
+        _write_private(_sessions_path(), json.dumps(_sessions or {}))
+    except OSError:
+        diag.exception("[Comcon] pairing sessions could not be saved")
+
+
+def _token_of(request: Any) -> Optional[str]:
+    cookies = getattr(request, "cookies", None) or {}
+    value = cookies.get(cookie_name())
+    return value if isinstance(value, str) and 20 <= len(value) <= 200 else None
+
+
+def has_session(request: Any) -> bool:
+    """THE check: this browser holds a live session made for THIS ComfyUI's port. Never raises."""
+    try:
+        token = _token_of(request)
+        if token is None:
+            return False
+        key = _hash(token)
+        with _lock:
+            sessions = _load_locked()
+            rec = next((v for k, v in sessions.items() if hmac.compare_digest(k, key)), None)
+            if rec is None or int(rec.get("port", -1)) != _port():
+                return False
+            now = _now()
+            if now - float(rec.get("last", 0)) > SESSION_IDLE_S:
+                sessions.pop(key, None)
+                _save_locked()
+                return False
+            if now - float(rec.get("last", 0)) > SESSION_TOUCH_S:
+                rec["last"] = now
+                _save_locked()
+        return True
+    except Exception:
+        diag.warning("[Comcon] pairing check failed; refusing", exc_info=True)
+        return False
+
+
+def unpair(request: Any) -> None:
+    token = _token_of(request)
+    if token is None:
+        return
+    with _lock:
+        if _load_locked().pop(_hash(token), None) is not None:
+            _save_locked()
+
+
+def set_cookie(resp: Any, token: str) -> None:
+    resp.set_cookie(cookie_name(), token, path=COOKIE_PATH, httponly=True, samesite="Strict",
+                    max_age=COOKIE_MAX_AGE_S)
+
+
+def public_state(request: Any = None) -> dict:
+    """All an unpaired page may learn."""
+    return {"paired": bool(request is not None and has_session(request))}
+
+
+# --- tests --------------------------------------------------------------------------------------------------------
+def current_code_for_tests() -> Optional[str]:
+    with _lock:
+        if not _issued:
+            _new_code_locked()
+        return _code
+
+
+def _forget_memory_for_tests() -> None:
+    global _sessions
+    with _lock:
+        _sessions = None
+
+
+def _reset_for_tests() -> None:
+    global _code, _code_expires, _wrong, _reissues, _locked, _last_wrong_at, _sessions, _issued
+    with _lock:
+        _code, _code_expires, _wrong, _reissues, _locked, _last_wrong_at, _sessions = None, 0.0, 0, 0, False, -1e18, None
+        _issued = False

@@ -29,6 +29,15 @@ import zlib
 from ..core.state import diag
 
 
+def _inside(folder: str, path: str) -> bool:
+    """True if `path`, with links and ".." resolved, is a file under `folder`."""
+    try:
+        root, real = os.path.realpath(folder), os.path.realpath(path)
+        return real != root and os.path.commonpath([root, real]) == root
+    except (OSError, ValueError):
+        return False
+
+
 __all__ = [
     "_inject_png_text_chunk",
     "_inject_png_text_chunks",
@@ -239,6 +248,10 @@ def _embed_metadata_in_outputs(
         if not filename.lower().endswith(".png"):
             continue
         filepath = os.path.join(output_dir, filename)
+        if not _inside(output_dir, filepath):
+            diag.warning("[Comcon] PNG metadata skipped, file is outside the output folder (job %s): %r",
+                         job_id, filename)
+            continue
         try:
             chunks: dict = {"comcon": comcon_chunk_value}
             if workflow_chunk_value:

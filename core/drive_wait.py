@@ -175,7 +175,21 @@ def hello_fact(comfy_dir: str, extra_yamls=()) -> "dict | None":
         return None
     if not m["custom_nodes"] and not m["roots"]:
         return None
-    return {"custom_nodes": m["custom_nodes"], "roots": m["folders"][:10]}
+    return {"custom_nodes": m["custom_nodes"], "roots": [_without_home(f) for f in m["folders"][:10]]}
+
+
+def _without_home(path) -> str:
+    """`path` with the user's home folder shown as "~" (2.3.89: the OS user name never leaves the machine in
+    WORKER_HELLO; the rest of a missing folder stays, the dashboard note names it)."""
+    text = str(path)
+    home = os.path.expanduser("~")
+    if home and home not in ("~", os.sep):
+        norm = os.path.normcase
+        if norm(text) == norm(home):
+            return "~"
+        if norm(text).startswith(norm(home.rstrip("\\/")) + os.sep):
+            return "~" + text[len(home.rstrip("\\/")):]
+    return text
 
 
 def prestartup_check(data_dir: str, main_path: str, cli_args=None, say=lambda *a, **k: None,

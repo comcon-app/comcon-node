@@ -20,9 +20,9 @@ All run at the user's LOGIN (a per-user hook needs no admin rights). A headless
 Linux box that never logs in needs `loginctl enable-linger <user>` -- a system
 setting we deliberately do not change.
 
-Opt-out: the dashboard switch (Settings > Workers, "Start ComfyUI again after a
+Opt-in (2.3.89): the dashboard switch (Settings > Workers, "Start ComfyUI again after a
 reboot", sent as WORKER_SETTINGS_UPDATE and applied at once by reapply()), the
-config key `boot_autostart_enabled` (default True) in comcon_config.json, or
+config key `boot_autostart_enabled` (default OFF since 2.3.89; only true turns it on) in comcon_config.json, or
 `python uninstall.py` in the node folder. Disabled -> the hook is removed. A managed launch context (ComfyUI Desktop and
 friends) never gets a hook -- its own manager owns startup.
 
@@ -422,7 +422,9 @@ def is_installed() -> bool:
 
 
 def enabled(cfg: dict) -> bool:
-    return cfg.get("boot_autostart_enabled", True) is not False
+    """THE reading of the setting: OFF until the user switches it on (2.3.89) -- only an explicit
+    True turns it on."""
+    return cfg.get("boot_autostart_enabled") is True
 
 
 # The arguments of this process's last ensure() (set at ComfyUI start), so the

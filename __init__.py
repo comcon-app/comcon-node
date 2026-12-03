@@ -696,21 +696,10 @@ else:
             diag.debug("[Comcon] launch-context detection failed", exc_info=True)
             _launch_context = "bare_python"
 
-        # Build env_snapshot - full os.environ minus secrets
-        _secret_keys = set()
-        _secret_substrings = ("token", "secret", "password", "api_key", "auth")
-        for _k in _os.environ:
-            _kl = _k.lower()
-            # COMCON_ALLOW_INSECURE_SERVER (a dev opt-in) must survive a relaunch.
-            if (_kl.startswith("comcon_") and _kl != "comcon_allow_insecure_server") \
-                    or any(s in _kl for s in _secret_substrings):
-                _secret_keys.add(_k)
-        _env_snapshot = {k: v for k, v in _os.environ.items() if k not in _secret_keys}
-        # never persist ComfyUI's own allocator
-        # entry (it re-adds one on every start; persisting it grew the value
-        # by one copy per supervisor relaunch).
+        # Build env_snapshot: ONLY the allow-listed names (2.3.89; runtime/launch_env.snapshot_env, the one rule,
+        # which also drops ComfyUI's own allocator entry).
         from .runtime import launch_env as _launch_env
-        _launch_env.strip_comfy_alloc_entry(_env_snapshot)
+        _env_snapshot = _launch_env.snapshot_env(_os.environ)
 
         # Load auto_restart_on_crash from config (default True)
         _sv_cfg = _load_config()

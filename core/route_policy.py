@@ -17,6 +17,9 @@ Policies (the verifier for each is `allows()` below):
   TUNNEL       a command the backend relays over the owner-authenticated control
                WS: only requests carrying the node's per-process tunnel-origin
                secret (set solely by connection/tunnel.make_http_request).
+  PAGE, TOKEN_PAGE  first a paired browser (core/pairing cookie), else 401; the
+               header and peer checks below are CSRF protection, not the secret.
+  PAIR         the ComfyUI page before it is paired: the pairing itself.
   PAGE         the ComfyUI page in this machine's own browser
                (core/local_origin.is_page: browser same-origin proof, rebinding-
                safe Host, peer = this machine or the container's gateway).
@@ -33,8 +36,8 @@ Policies (the verifier for each is `allows()` below):
 Callers: comcon_sync.js -> status,
 workflow-push/pull, pending-command, command-ack, command-claim, sync-ready;
 comcon_panel.js ->
-status, iframe-url, auth/login|register|logout, reconnect, oauth/{p}/start,
-settings; the backend relay -> the 7 TUNNEL commands (backend/core/
+status, open-dashboard, pair, pair/state, pair/new-code, unpair, llm-hosts, auth/login|register|logout, reconnect,
+oauth/{p}/start; the backend relay -> the 7 TUNNEL commands (backend/core/
 node_tunnel_commands.py); the dashboard (cross-origin, own tok) -> image,
 oauth/callback.
 """
@@ -46,7 +49,7 @@ import secrets
 import threading
 import time
 from enum import Enum
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, Optional
 
 diag = logging.getLogger("comcon_node")
 
@@ -58,6 +61,7 @@ class Policy(str, Enum):
     OAUTH_FLOW = "OAUTH_FLOW"
     SIGNED = "SIGNED"
     PUBLIC = "PUBLIC"
+    PAIR = "PAIR"
 
 
 class Route(NamedTuple):
@@ -91,8 +95,15 @@ ROUTES: tuple[Route, ...] = (
     Route("POST", "/comcon/reconnect", Policy.PAGE, "_handle_reconnect"),
     Route("GET", "/comcon/oauth/{provider}/start", Policy.PAGE, "_handle_oauth_start"),
     Route("GET", "/comcon/telemetry-preview", Policy.PAGE, "_handle_telemetry_preview"),
-    Route("GET", "/comcon/iframe-url", Policy.TOKEN_PAGE, "_handle_iframe_url"),
     Route("GET", "/comcon/open-dashboard", Policy.TOKEN_PAGE, "_handle_open_dashboard"),
+    # --- pairing (node 2.3.89, core/pairing.py): the only routes an UNPAIRED page may use ---
+    Route("POST", "/comcon/pair", Policy.PAIR, "_handle_pair"),
+    Route("GET", "/comcon/pair/state", Policy.PAIR, "_handle_pair_state"),
+    Route("POST", "/comcon/pair/new-code", Policy.PAGE, "_handle_pair_new_code"),
+    Route("POST", "/comcon/unpair", Policy.PAGE, "_handle_unpair"),
+    # the owner's model-server list on THIS worker (connection/llm_door.py)
+    Route("GET", "/comcon/llm-hosts", Policy.PAGE, "_handle_llm_hosts_get"),
+    Route("POST", "/comcon/llm-hosts", Policy.PAGE, "_handle_llm_hosts_set"),
     # --- the OAuth popup returning from comcon.run ---
     # The flow nonce is IN the path (inside the return_to the backend echoes;
     # HMAC-signed only when a worker_token exists) AND in this browser's
@@ -107,6 +118,11 @@ ROUTES: tuple[Route, ...] = (
     Route("OPTIONS", "/comcon/image", Policy.PUBLIC, "_handle_comcon_image_options"),
     Route("OPTIONS", "/comcon/upload-media", Policy.PUBLIC, "_handle_upload_media_options"),
 )
+
+
+def route_for_path(path: str) -> "Route | None":
+    """The table row of `path` (a /comcon/ path has exactly one method)."""
+    return next((r for r in ROUTES if r.path == path), None)
 
 
 def policy_for(method: str, path: str) -> Policy | None:
@@ -162,20 +178,29 @@ def consume_oauth_flow(nonce: str | None, now: Callable[[], float] = time.time) 
 
 # --- the verifier -------------------------------------------------------------
 
-def allows(policy: Policy, request: Any) -> bool:
-    """True if `request` satisfies `policy`. Never raises."""
-    from . import local_origin, open_tab
+PAIRING_REQUIRED = "pairing_required"
+FORBIDDEN = "forbidden"
+
+
+def check(policy: Policy, request: Any) -> Optional[str]:
+    """THE check (the ONE place that decides who may call a route): None when `request` satisfies `policy`, else
+    the refusal: PAIRING_REQUIRED (a PAGE / TOKEN_PAGE caller without a pairing session -- the secret comes first,
+    so such a caller learns nothing else) or FORBIDDEN. Never raises."""
+    from . import local_origin, open_tab, pairing
     try:
         if policy is Policy.PUBLIC:
-            return True
+            return None
         if policy is Policy.SIGNED:
             # This machine only (loopback or one of its own addresses); the
             # handler then verifies its own per-request HMAC token.
-            return local_origin.is_local_addr(getattr(request, "remote", None) or "")
+            return None if local_origin.is_local_addr(getattr(request, "remote", None) or "") else FORBIDDEN
         if policy is Policy.TUNNEL:
-            return open_tab.is_tunnel_origin(request.headers)
-        if policy is Policy.PAGE or policy is Policy.TOKEN_PAGE:
-            return local_origin.is_page(request)
+            return None if open_tab.is_tunnel_origin(request.headers) else FORBIDDEN
+        if policy in (Policy.PAGE, Policy.TOKEN_PAGE) and not pairing.has_session(request):
+            return PAIRING_REQUIRED
+        if policy in (Policy.PAGE, Policy.TOKEN_PAGE, Policy.PAIR):
+            # the browser same-origin proof: CSRF protection, not the secret
+            return None if local_origin.is_page(request) else FORBIDDEN
         if policy is Policy.OAUTH_FLOW:
             # The cookie must be THIS callback's
             # nonce (the path segment), then it is consumed.
@@ -184,12 +209,17 @@ def allows(policy: Policy, request: Any) -> bool:
             flow = (getattr(request, "match_info", None) or {}).get("flow")
             if not got or not flow or not hmac.compare_digest(
                     got.encode("utf-8", "surrogateescape"), flow.encode("utf-8", "surrogateescape")):
-                return False
-            return consume_oauth_flow(got)
+                return FORBIDDEN
+            return None if consume_oauth_flow(got) else FORBIDDEN
     except Exception:
         diag.warning("[Comcon] route policy %s could not evaluate the request; refusing", policy, exc_info=True)
-        return False
-    return False
+        return FORBIDDEN
+    return FORBIDDEN
+
+
+def allows(policy: Policy, request: Any) -> bool:
+    """True if `request` satisfies `policy` (the yes/no view of check()). Never raises."""
+    return check(policy, request) is None
 
 
 # A LAN scan must not flood the log -- one
@@ -231,16 +261,13 @@ def _log_refusal(request, policy: Policy) -> None:
 
 
 def warn_if_container() -> None:
-    """With docker-proxy every connection -- the
-    host's browser AND other machines -- arrives from the bridge gateway, so the
-    PAGE policy cannot tell them apart inside a container."""
+    """A published container port makes every caller, the host's browser
+    included, arrive from the bridge gateway, which is not this machine."""
     from . import local_origin
     if local_origin.in_container():
         diag.warning(
-            "[Comcon] Running in a container: the node cannot tell this machine's browser from other "
-            "machines on the network (every connection arrives from the container gateway). Publish "
-            "ComfyUI only on 127.0.0.1 (e.g. -p 127.0.0.1:8188:8188) or rely on the Comcon account token.")
-
+            "[Comcon] Running in a container: the Comcon panel only answers a browser whose address is this "
+            "container itself (for example with host networking). Job execution is unaffected.")
 
 def enforce(route: Route, handler: Callable, *, json_response: Callable,
             html_response: Callable | None = None):
@@ -254,17 +281,21 @@ def enforce(route: Route, handler: Callable, *, json_response: Callable,
 
     async def _enforced(request):
         from . import local_origin
-        ok = allows(policy, request)
-        if not ok:
-            _log_refusal(request, policy)
+        refused = check(policy, request)
+        if refused is not None:
+            status = 401 if refused == PAIRING_REQUIRED else 403
+            if refused == FORBIDDEN:
+                _log_refusal(request, policy)
             query = getattr(getattr(request, "rel_url", None), "query", None) or {}
             if html_response is not None and query.get("nav") == "1":
                 # A refused top-level navigation (the OAuth popup) gets a
                 # readable page, not raw JSON.
-                return html_response(_NAV_REFUSED_HTML, status=403)
-            return json_response({"error": "forbidden", "policy": policy.value}, status=403)
+                return html_response(_NAV_REFUSED_HTML, status=status)
+            if refused == PAIRING_REQUIRED:
+                return json_response({"error": PAIRING_REQUIRED}, status=401)
+            return json_response({"error": FORBIDDEN, "policy": policy.value}, status=403)
         request["comcon_peer"] = _peer(request)
-        if policy in (Policy.PAGE, Policy.TOKEN_PAGE):
+        if policy in (Policy.PAGE, Policy.TOKEN_PAGE, Policy.PAIR):
             request["comcon_page_origin"] = local_origin.parse_host(request.headers.get("Host"))
         if policy is Policy.TOKEN_PAGE:
             request["comcon_token_ok"] = local_origin.is_token_page(request)

@@ -358,26 +358,47 @@ def telemetry_effectively_enabled(cfg: "dict | None" = None) -> bool:
     return cfg.get("telemetry_enabled", cfg.get("telemetry", True)) is not False
 
 
+#: fields no node version may keep (2.3.89: cloud_token was saved after sign-in and never read)
+RETIRED_FIELDS = ("cloud_token",)
+
+
+def drop_retired_fields() -> None:
+    """Remove RETIRED_FIELDS from comcon_config.json (once per start; a no-op when none is there)."""
+    with _config_lock:
+        cfg = load_config()
+        if not any(k in cfg for k in RETIRED_FIELDS):
+            return
+        for k in RETIRED_FIELDS:
+            cfg.pop(k, None)
+        _write_config(cfg)
+    diag.info("[Comcon] removed retired fields from comcon_config.json")
+
+
 def save_config_field(key: str, value: str) -> None:
     """Write a single key to comcon_config.json at AppData (thread-safe, atomic write)."""
     with _config_lock:
         cfg = load_config()
         cfg[key] = value
-        # Always write to the new AppData location
-        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-        tmp_path = CONFIG_PATH + ".tmp"
-        try:
-            with open_private(tmp_path) as f:
-                json.dump(cfg, f, indent=2)
-            os.replace(tmp_path, CONFIG_PATH)
-            if os.name != 'nt':
-                try:
-                    os.chmod(CONFIG_PATH, 0o600)
-                except OSError as chmod_exc:
-                    diag.debug("[Comcon] Could not set config file permissions: %s", chmod_exc)
-        except OSError as exc:
-            diag.error("[Comcon] Could not write config: %s", exc)
+        _write_config(cfg)
+
+
+def _write_config(cfg: dict) -> None:
+    """The ONE writer of comcon_config.json (caller holds _config_lock)."""
+    # Always write to the new AppData location
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    tmp_path = CONFIG_PATH + ".tmp"
+    try:
+        with open_private(tmp_path) as f:
+            json.dump(cfg, f, indent=2)
+        os.replace(tmp_path, CONFIG_PATH)
+        if os.name != 'nt':
             try:
-                os.unlink(tmp_path)
-            except OSError as unlink_exc:
-                diag.debug("[Comcon] Could not remove temp config file after write failure: %s", unlink_exc)
+                os.chmod(CONFIG_PATH, 0o600)
+            except OSError as chmod_exc:
+                diag.debug("[Comcon] Could not set config file permissions: %s", chmod_exc)
+    except OSError as exc:
+        diag.error("[Comcon] Could not write config: %s", exc)
+        try:
+            os.unlink(tmp_path)
+        except OSError as unlink_exc:
+            diag.debug("[Comcon] Could not remove temp config file after write failure: %s", unlink_exc)

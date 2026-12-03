@@ -17,10 +17,9 @@ Map of this file:
     page commands       pending-command, command-claim, command-ack
     panel               status, auth login/register/logout, oauth start/callback,
                         sync-ready, reconnect, telemetry-preview, open-dashboard,
-                        iframe-url
+                        pair, pair/state, pair/new-code, unpair, llm-hosts
     signed media        upload-media, image (+ their OPTIONS)
-    ComfyUI patches     origin check skipped for GET/HEAD (the dashboard embeds
-                        ComfyUI), CSP frame-ancestors for the dashboard origin
+    ComfyUI itself      left as ComfyUI sets it (2.3.89: no origin-check or CSP patch)
 """
 
 import asyncio
@@ -450,8 +449,7 @@ def _seed_worker_jwt_cache(jwt: str) -> None:
     requires that claim -- so a cached login JWT is a credential the backend
     must refuse by design. Because `_mint_worker_jwt` short-circuits on the
     cache while it has 5 minutes of headroom, caching one would be served for
-    its full life, every `/comcon/iframe-url` would get a 403, and the panel
-    would show "Comcon servers are unreachable".
+    its full life and every `/api/auth/worker-token` call (open-dashboard) would get a 403.
 
     SSOT. `_worker_jwt_cache` has exactly ONE writer -- `_mint_worker_jwt`,
     the bound-mint path -- so the cache is a pure mirror of the single minted
@@ -1473,13 +1471,10 @@ def register_routes():
             )
 
             tier = resp_data.get("tier", "free")
-            cloud_token = resp_data.get("cloud_token", "")
             jwt = resp_data.get("jwt", "")
 
             save_config_field("user_email", email)
             save_config_field("user_tier", tier)
-            if cloud_token:
-                save_config_field("cloud_token", cloud_token)
             # the login JWT is held in memory only and re-enables minting.
             # It is never written to comcon_config.json, and the browser-class
             # refresh_token is intentionally discarded (not persisted).
@@ -1530,7 +1525,6 @@ def register_routes():
                 "ok": True,
                 "tier": tier,
                 "email": email,
-                "has_cloud_token": bool(cloud_token),
             })
 
         except urllib.error.HTTPError as exc:
@@ -1579,13 +1573,10 @@ def register_routes():
                 return _aio_web.json_response({"ok": True, "verify_email": True, "email": email})
 
             tier = resp_data.get("tier", "free")
-            cloud_token = resp_data.get("cloud_token", "")
             jwt = resp_data.get("jwt", "")
 
             save_config_field("user_email", email)
             save_config_field("user_tier", tier)
-            if cloud_token:
-                save_config_field("cloud_token", cloud_token)
             import secrets as _secrets
             unique_worker_token = _secrets.token_urlsafe(32)
             save_config_field("worker_token", unique_worker_token)
@@ -1844,12 +1835,67 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
         diag.info("[Comcon] OAuth callback: login complete for account %s", redact(email))
         return _oauth_result_page(True, f"Signed in as {email}" if email else "Signed in successfully")
 
+    async def _handle_pair(request):
+        """POST /comcon/pair {"code"} -- pairing itself (core/pairing.py). The answer is one fixed word per state,
+        never anything about the code."""
+        from ..core import pairing
+        try:
+            body = await request.json()
+        except Exception:
+            return _aio_web.json_response({"error": "Invalid JSON"}, status=400)
+        token, why = pairing.try_pair(body.get("code") if isinstance(body, dict) else None)
+        if token is None:
+            return _aio_web.json_response({"error": why}, status=429 if why in ("wait", "locked") else 403)
+        resp = _aio_web.json_response({"ok": True})
+        pairing.set_cookie(resp, token)
+        return resp
+
+    async def _handle_pair_state(request):
+        """GET /comcon/pair/state -- {"paired": bool}, nothing else (core/pairing.public_state)."""
+        from ..core import pairing
+        return _aio_web.json_response(pairing.public_state(request))
+
+    async def _handle_pair_new_code(request):
+        """POST /comcon/pair/new-code -- "Pair another browser" from a PAIRED page: a new code goes to the
+        terminal, never into this answer."""
+        from ..core import pairing
+        pairing.new_code()
+        return _aio_web.json_response({"ok": True})
+
+    async def _handle_unpair(request):
+        from ..core import pairing
+        pairing.unpair(request)
+        resp = _aio_web.json_response({"ok": True})
+        resp.del_cookie(pairing.cookie_name(), path=pairing.COOKIE_PATH)
+        return resp
+
+    async def _handle_llm_hosts_get(request):
+        """GET /comcon/llm-hosts -- the model servers the owner allowed on THIS worker."""
+        from ..connection.llm_door import allowed_hosts_list
+        return _aio_web.json_response({"hosts": allowed_hosts_list(load_config())})
+
+    async def _handle_llm_hosts_set(request):
+        """POST /comcon/llm-hosts {"hosts": [...]} -- set the list (plain host names / IP addresses only); the
+        server's COMI_LLM_CONFIG may only pick from it."""
+        from ..connection.llm_door import clean_allowed_hosts
+        try:
+            body = await request.json()
+        except Exception:
+            return _aio_web.json_response({"error": "Invalid JSON"}, status=400)
+        rows = body.get("hosts") if isinstance(body, dict) else None
+        if not isinstance(rows, list) or len(rows) > 50:
+            return _aio_web.json_response({"error": "hosts must be a list"}, status=400)
+        good, bad = clean_allowed_hosts(rows)
+        if bad:
+            return _aio_web.json_response({"error": "not_a_host", "refused": bad}, status=400)
+        save_config_field("llm_allowed_hosts", good)
+        return _aio_web.json_response({"hosts": good})
+
     async def _handle_auth_logout(request):
         """POST /comcon/auth/logout -- clear cloud credentials from config."""
         global _worker_jwt_cache, _worker_jwt_expires_at, _mint_disabled_until_relogin
         # Logout wipes credentials: PAGE policy (core/route_policy) -- only the
         # ComfyUI page on this machine reaches this handler.
-        save_config_field("cloud_token", "")
         # worker_token is NOT cleared on logout — it's the machine's stable
         # identity, not the user's session. Resetting it on every logout caused
         # duplicate worker rows in the backend (AUTH-FIX-3F bug A).
@@ -1943,102 +1989,6 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
         diag.info("[Comcon] open-dashboard: %s %s", "opened" if opened else "no browser for", url.split("?", 1)[0])
         return _aio_web.json_response({"status": "opened" if opened else "no_browser"})
 
-    async def _handle_iframe_url(request):
-        """GET /comcon/iframe-url — returns one-time authenticated dashboard URL for iframe src.
-
-        Same auth flow as open-dashboard but does NOT open a browser.
-        Falls back to bare dashboard URL on any failure.
-        """
-        cfg = load_config()
-        server_url = cfg.get("server_url", "").strip()
-        http_url = (
-            server_url.replace("wss://", "https://").replace("ws://", "http://")
-            if server_url else "https://comcon.run"
-        )
-        dashboard_url = http_url + "/dashboard"
-
-        # The one-time URL below redeems into a full dashboard session. Only
-        # the panel in the ComfyUI page on this machine gets it; anyone else
-        # gets the plain (login) dashboard.
-        # The token needs POSITIVE proof; without it the panel gets the plain
-        # dashboard -- not a block, just no one-time login.
-        if not request.get("comcon_token_ok"):  # set by route_policy.enforce (TOKEN_PAGE)
-            diag.info("[Comcon] iframe-url: no loopback same-origin proof; serving the plain dashboard (peer %s)", request.get("comcon_peer"))
-            return _aio_web.json_response({"url": dashboard_url, "fallback": True, "reason": "not_local"})
-
-        # mint a fresh in-memory JWT from the durable worker_token.
-        loop = asyncio.get_event_loop()
-        worker_jwt = await loop.run_in_executor(None, _mint_worker_jwt)
-        if not worker_jwt:
-            return _aio_web.json_response(
-                {"url": dashboard_url, "fallback": True, "reason": "no_jwt"}
-            )
-
-        try:
-            data = await loop.run_in_executor(
-                None, _sync_http_post, f"{http_url}/api/auth/worker-token", b"",
-                {"Authorization": f"Bearer {worker_jwt}", "Content-Type": "application/json", "User-Agent": _COMCON_UA},
-                5,
-            )
-            one_time_url = data.get("url")
-            if one_time_url:
-                return _aio_web.json_response({"url": one_time_url})
-        except urllib.error.HTTPError as he:
-            if he.code == 401:
-                return _aio_web.json_response(
-                    {"url": dashboard_url, "fallback": True, "reason": "jwt_expired"}
-                )
-            if he.code == 403:
-                # The backend's token<->worker binding gate answers 403
-                # (not 401) when the presented JWT is the wrong CLASS -- e.g.
-                # unbound, or bound to a worker that is detached/rotated. Left
-                # unhandled, the cached credential would pin the panel to
-                # "Comcon servers are unreachable" for its whole life even
-                # though a fresh mint would succeed immediately.
-                #
-                # So drop the cached credential and force exactly ONE re-mint.
-                # This changes NOTHING about the backend gate -- it does not
-                # relax it, retry past it, or fall back to an unbound token; a
-                # re-minted JWT faces the identical check, and a worker that is
-                # genuinely detached is refused again and degrades honestly. It
-                # only stops a stale local credential from pinning the panel to
-                # an error it can recover from by itself.
-                global _worker_jwt_cache, _worker_jwt_expires_at
-                diag.warning(
-                    "[Comcon] iframe-url refused (403): dropping the cached "
-                    "worker JWT and re-minting once (NODE-2313)"
-                )
-                _worker_jwt_cache = None
-                _worker_jwt_expires_at = 0.0
-                retry_jwt = await loop.run_in_executor(None, _mint_worker_jwt)
-                if retry_jwt and retry_jwt != worker_jwt:
-                    try:
-                        data = await loop.run_in_executor(
-                            None, _sync_http_post,
-                            f"{http_url}/api/auth/worker-token", b"",
-                            {"Authorization": f"Bearer {retry_jwt}",
-                             "Content-Type": "application/json",
-                             "User-Agent": _COMCON_UA},
-                            5,
-                        )
-                        one_time_url = data.get("url")
-                        if one_time_url:
-                            return _aio_web.json_response({"url": one_time_url})
-                    except Exception as retry_exc:
-                        # The retry failing is not a silent condition.
-                        diag.warning(
-                            "[Comcon] iframe-url re-mint retry failed: %s",
-                            retry_exc,
-                        )
-            else:
-                diag.warning("[Comcon] iframe-url fetch HTTP %s", he.code)
-        except Exception as exc:
-            diag.warning("[Comcon] iframe-url fetch failed: %s", exc)
-
-        return _aio_web.json_response(
-            {"url": dashboard_url, "fallback": True, "reason": "fetch_error"}
-        )
-
     def _apply_image_cors(response, server_url, is_options=False):
         """Set the CORS + Private-Network headers the dashboard fetch needs.
 
@@ -2128,6 +2078,8 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
     # may exist (tests/test_route_policy.py).
     from ..core import route_policy as _route_policy
     _route_policy.warn_if_container()
+    from ..core import pairing as _pairing
+    _pairing.new_code()
     # The interface list is read now and then
     # every 30 s in the background -- the page check only reads the snapshot.
     from ..core.local_origin import start_interface_refresher
@@ -2149,67 +2101,11 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
             ),
         )
 
-    # ------------------------------------------------------------------
-    # Patch ComfyUI's origin_only_middleware for iframe embedding support.
-    # ComfyUI blocks cross-origin requests on loopback addresses to prevent CSRF.
-    # Comcon embeds ComfyUI in an iframe from a different origin, triggering this.
-    # Fix: skip the origin check for safe methods (GET/HEAD) — standard CSRF practice.
-    # State-changing methods (POST/PUT/DELETE/PATCH) keep the original check.
-    # ------------------------------------------------------------------
+    # 2.3.89 (Comfy registry review): ComfyUI's own origin check and Content-Security-Policy are left exactly as
+    # ComfyUI sets them -- nothing frames ComfyUI any more, and every /comcon/ route runs its own policy.
     try:
-        _app = _PromptServer.instance.app
-        for _i, _mw in enumerate(_app.middlewares):
-            _mw_name = getattr(_mw, '__qualname__', getattr(_mw, '__name__', ''))
-            if 'origin_only_middleware' in _mw_name:
-                _original_origin_mw = _mw
-
-                @_aio_web.middleware
-                async def _comcon_origin_patch(request, handler, _orig=_original_origin_mw):
-                    # Bypass origin check only for Comcon's own /comcon/* paths on safe methods.
-                    # All other ComfyUI paths (/history, /queue, /view, etc.) retain full origin
-                    # validation — prevents cross-origin reads of ComfyUI API by third-party pages.
-                    if request.path.startswith('/comcon/') and request.method in ('GET', 'HEAD', 'OPTIONS'):
-                        if request.method == 'OPTIONS':
-                            return _aio_web.Response()
-                        return await handler(request)
-                    return await _orig(request, handler)
-
-                _app.middlewares[_i] = _comcon_origin_patch
-                diag.debug("[Comcon] Patched origin_only_middleware -- GET/HEAD bypass for iframe embedding")
-                break
-    except Exception as _e:
-        diag.warning(
-            "[Comcon] Could not patch origin_only_middleware (ComfyUI version incompatibility?). "
-            "The Comcon panel may not load in embedded mode. Job execution is unaffected. "
-            "Error: %s", _e
-        )
-
-    try:
-        # Patch ComfyUI's CSP header to allow iframe embedding from any origin.
-        # ComfyUI's block_external_middleware sets a strict CSP with no frame-ancestors,
-        # which blocks our React app from embedding ComfyUI in an iframe.
-        # If this patch fails (e.g. ComfyUI changed its on_response_prepare API),
-        # the Comcon panel may not load inside iframes but job execution is unaffected.
-        async def _patch_csp(request, response):
-            csp = response.headers.get('Content-Security-Policy', '')
-            if not csp:
-                return
-            _cfg = load_config()
-            _server = _cfg.get("server_url", "").strip().rstrip("/") or "https://comcon.run"
-            # Always replace/inject frame-ancestors — ComfyUI may set an invalid
-            # wildcard value like 'http://192.168.0.*:*' (not supported in
-            # frame-ancestors per spec) which Chrome warns about and ignores,
-            # meaning the Comcon dashboard origin is not whitelisted. Strip any
-            # existing frame-ancestors directive and set our own valid value.
-            import re as _re
-            csp = _re.sub(r';\s*frame-ancestors[^;]*', '', csp).rstrip(';')
-            csp = csp + f"; frame-ancestors {_server} 'self';"
-            response.headers['Content-Security-Policy'] = csp
-
-        # Tier-1: ensure CORS/PNA headers on /comcon/image even when the patched
-        # origin_only_middleware short-circuits the OPTIONS preflight to an empty
-        # Response (it returns before _handle_comcon_image_options runs). The GET
-        # handler already sets these directly; this hook is the preflight safety net.
+        # Tier-1: CORS/PNA headers on every /comcon/image answer (the GET handler sets them too; this hook covers
+        # any answer ComfyUI's own middleware makes for that path).
         async def _patch_image_cors(request, response):
             if request.path != "/comcon/image":
                 return
@@ -2224,15 +2120,10 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
                 response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
 
         if hasattr(_PromptServer.instance.app, 'on_response_prepare'):
-            _PromptServer.instance.app.on_response_prepare.append(_patch_csp)
             _PromptServer.instance.app.on_response_prepare.append(_patch_image_cors)
-            diag.debug("[Comcon] CSP frame-ancestors header injection applied successfully")
     except Exception as exc:
-        diag.warning(
-            "[Comcon] Could not inject CSP headers (ComfyUI version incompatibility?). "
-            "The Comcon panel may not load in embedded mode. Job execution is unaffected. "
-            "Error: %s", exc
-        )
+        diag.warning("[Comcon] Could not add the /comcon/image CORS hook (ComfyUI version incompatibility?). "
+                     "Job execution is unaffected. Error: %s", exc)
 
     diag.debug("[Comcon] All /comcon/* routes registered successfully")
 
@@ -2240,6 +2131,9 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
     # from the durable worker_token and held in memory only. Clear any
     # browser-class refresh_token and stale persisted JWT left by older versions.
     _clear_stale_persisted_credentials()
+    # 2.3.89: cloud_token was saved after sign-in and never read; an old saved one is removed.
+    from ..core.config import drop_retired_fields as _drop_retired_fields
+    _drop_retired_fields()
 
     return True
 
