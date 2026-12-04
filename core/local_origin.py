@@ -315,6 +315,11 @@ def in_container() -> bool:
     return _in_container_from(cgroup=_read_text("/proc/1/cgroup"), mountinfo=_read_text("/proc/self/mountinfo"))
 
 
+def is_loopback_peer(request: Any) -> bool:
+    """The TCP peer is this computer's loopback (core/pairing.code_required: a browser on this computer)."""
+    return (getattr(request, "remote", None) or "") in _LOOPBACK_PEERS
+
+
 def is_token_request(request: Any, port: int) -> bool:
     """TOKEN level (see module doc)."""
     try:

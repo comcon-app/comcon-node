@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Comcon contributors
-"""THE pairing secret of the Comcon panel (node 2.3.89, Comfy registry review of 2.3.88).
+"""THE pairing secret of the Comcon panel (node 2.3.89, Comfy registry review of 2.3.88; 2.3.90 SIMPLE LINK).
+
+2.3.90: the sign-in IS the pairing. A sign-in the Comcon server confirmed for THIS worker (its account owns the
+worker, or claims a never-linked one; another account gets the server's 409) leaves a short single-use LINK cookie;
+the panel's "Link and open dashboard" click turns it into the session (finish_link). The terminal code is only the
+fallback for a NEVER-linked worker signed in from a browser that is not on this computer (code_required): it is
+made after the confirmed sign-in and typed before the Link click, never at start.
 
 Every PAGE and TOKEN_PAGE route (core/route_policy.py) answers only a browser that holds a pairing session; the
 header and peer checks in front of it stay as CSRF protection, they are not the secret (a program on this machine,
@@ -22,7 +28,7 @@ THE SESSION
   * 32 random bytes in an HttpOnly, SameSite=Strict cookie on /comcon/, named with ComfyUI's port (cookies are not
     port-isolated: another local server on another port gets it, but it is useless there).
   * The node keeps only sha256(token) with the port, in an owner-only file, so a paired browser stays paired across
-    restarts; SESSION_IDLE_S without use ends it; at most MAX_SESSIONS (oldest dropped); Unpair deletes it here.
+    restarts until Sign out (unpair deletes it here); at most MAX_SESSIONS (the least recently used dropped).
 STANDALONE of the turn: stdlib only.
 """
 from __future__ import annotations
@@ -45,11 +51,11 @@ CODE_TTL_S = 600.0
 TRY_GAP_S = 1.0
 WRONG_LIMIT = 5
 REISSUE_LIMIT = 3
-SESSION_IDLE_S = 30 * 86400.0
 SESSION_TOUCH_S = 3600.0
 MAX_SESSIONS = 20
 COOKIE_PATH = "/comcon/"
-COOKIE_MAX_AGE_S = int(SESSION_IDLE_S)
+COOKIE_MAX_AGE_S = 400 * 86400        # a session lasts until Sign out (400 days = the browsers' cookie cap)
+LINK_TTL_S = 600.0
 CODE_FILE = "comcon-pairing-code.txt"
 SESSIONS_FILE = "comcon_pair_sessions.json"
 CONSOLE_MSG_ID = "PAIRING_CODE"
@@ -63,6 +69,7 @@ _locked = False
 _last_wrong_at = -1e18
 _sessions: Optional[dict] = None   # sha256 hex -> {"port": int, "last": float}
 _issued = False
+_links: dict = {}                  # sha256(link token) -> expiry; memory only, single use
 
 
 def _now() -> float:
@@ -81,6 +88,10 @@ def _data_dir() -> str:
 
 def cookie_name(port: Optional[int] = None) -> str:
     return "comcon_pair_%d" % (_port() if port is None else int(port))
+
+
+def link_cookie_name(port: Optional[int] = None) -> str:
+    return "comcon_link_%d" % (_port() if port is None else int(port))
 
 
 def _pretty(code: str) -> str:
@@ -166,7 +177,7 @@ def _new_code_locked() -> str:
 
 
 def new_code() -> str:
-    """A fresh code (each ComfyUI start, and "Pair another browser" from a paired page)."""
+    """A fresh code (2.3.90: only through start_link(needs_code=True), and the tests)."""
     with _lock:
         return _new_code_locked()
 
@@ -206,14 +217,96 @@ def try_pair(value: Any) -> "tuple[Optional[str], str]":
             return None, "wrong"
         _code = None                       # single use
         _drop_code_file()
-        token = secrets.token_urlsafe(32)
-        sessions = _load_locked()
-        sessions[_hash(token)] = {"port": _port(), "last": now}
-        while len(sessions) > MAX_SESSIONS:
-            sessions.pop(min(sessions, key=lambda k: sessions[k].get("last", 0)))
-        _save_locked()
+        token = _issue_session_locked(now)
     diag.info("[Comcon] a browser was paired")
     return token, "ok"
+
+
+def _issue_session_locked(now: float) -> str:
+    token = secrets.token_urlsafe(32)
+    sessions = _load_locked()
+    sessions[_hash(token)] = {"port": _port(), "last": now}
+    while len(sessions) > MAX_SESSIONS:
+        sessions.pop(min(sessions, key=lambda k: sessions[k].get("last", 0)))
+    _save_locked()
+    return token
+
+
+# --- 2.3.90: the sign-in is the pairing ---------------------------------------------------------------------------
+def code_required(request: Any, cfg: dict) -> bool:
+    """True only for a NEVER-linked worker (no worker_id yet) signed in from a browser that is not on this computer
+    and holds no session: whoever on the LAN got there first could otherwise link it to their own account. Read
+    BEFORE the sign-in registers the worker; the code then sits between the confirmed sign-in and the Link click
+    ("step 2.5"). Never raises (asks for the code on error)."""
+    try:
+        if has_session(request) or cfg.get("worker_id"):
+            return False
+        from .local_origin import is_loopback_peer
+        return not is_loopback_peer(request)
+    except Exception:
+        diag.warning("[Comcon] first-link check failed; asking for the code", exc_info=True)
+        return True
+
+
+def start_link(resp: Any, needs_code: bool = False, relink: bool = False) -> None:
+    """Only after a sign-in the Comcon server CONFIRMED for this worker: a single-use link cookie (LINK_TTL_S).
+    needs_code: the Link click works only once this browser also paired with the terminal code (made now)."""
+    token = secrets.token_urlsafe(32)
+    with _lock:
+        now = _now()
+        for k in [k for k, rec in _links.items() if rec[0] < now]:
+            _links.pop(k, None)
+        _links[_hash(token)] = (now + LINK_TTL_S, bool(needs_code), bool(relink))
+        if needs_code and not _locked and (_code is None or now > _code_expires):
+            _new_code_locked()
+    resp.set_cookie(link_cookie_name(), token, path=COOKIE_PATH, httponly=True, samesite="Strict",
+                    max_age=int(LINK_TTL_S))
+
+
+def _link_of(request: Any) -> Optional[str]:
+    cookies = getattr(request, "cookies", None) or {}
+    value = cookies.get(link_cookie_name())
+    return value if isinstance(value, str) and 20 <= len(value) <= 200 else None
+
+
+def has_link(request: Any) -> bool:
+    return _link_rec(request) is not None
+
+
+def _link_rec(request: Any) -> "Optional[tuple]":
+    token = _link_of(request)
+    if token is None:
+        return None
+    with _lock:
+        rec = _links.get(_hash(token))
+        return rec if rec is not None and rec[0] >= _now() else None
+
+
+def link_is_relink(request: Any) -> bool:
+    """The waiting link is for a machine that was linked before this sign-in (the panel says it is linked)."""
+    rec = _link_rec(request)
+    return bool(rec is not None and rec[2])
+
+
+def link_needs_code(request: Any) -> bool:
+    """A confirmed sign-in waits, but this browser must type the terminal code before the Link click."""
+    rec = _link_rec(request)
+    return bool(rec is not None and rec[1] and not has_session(request))
+
+
+def finish_link(request: Any) -> Optional[str]:
+    """The "Link and open dashboard" click: consumes the link cookie, returns the new session token (or None)."""
+    token = _link_of(request)
+    if token is None or link_needs_code(request):
+        return None
+    with _lock:
+        now = _now()
+        rec = _links.pop(_hash(token), None)
+        if rec is None or rec[0] < now:
+            return None
+        session = _issue_session_locked(now)
+    diag.info("[Comcon] a browser was linked")
+    return session
 
 
 def _hash(token: str) -> str:
@@ -266,10 +359,6 @@ def has_session(request: Any) -> bool:
             if rec is None or int(rec.get("port", -1)) != _port():
                 return False
             now = _now()
-            if now - float(rec.get("last", 0)) > SESSION_IDLE_S:
-                sessions.pop(key, None)
-                _save_locked()
-                return False
             if now - float(rec.get("last", 0)) > SESSION_TOUCH_S:
                 rec["last"] = now
                 _save_locked()
@@ -279,7 +368,21 @@ def has_session(request: Any) -> bool:
         return False
 
 
+def clear_sessions() -> None:
+    """Every browser signs in again: a confirmed sign-in for ANOTHER account, or a full logout of the worker."""
+    global _sessions
+    with _lock:
+        _sessions = {}
+        _links.clear()
+        _save_locked()
+
+
 def unpair(request: Any) -> None:
+    """Sign out: this browser's session AND a link still waiting for its click (2.3.90: not linked = signed out)."""
+    link = _link_of(request)
+    if link is not None:
+        with _lock:
+            _links.pop(_hash(link), None)
     token = _token_of(request)
     if token is None:
         return
@@ -293,9 +396,15 @@ def set_cookie(resp: Any, token: str) -> None:
                     max_age=COOKIE_MAX_AGE_S)
 
 
-def public_state(request: Any = None) -> dict:
-    """All an unpaired page may learn."""
-    return {"paired": bool(request is not None and has_session(request))}
+def public_state(request: Any = None, linked: bool = False, connected: bool = False) -> dict:
+    """All a page without a session may learn: whether this worker is linked and connected to comcon.run (the logo
+    dot; no e-mail, no account), and this browser's OWN step -- paired, a confirmed sign-in waiting for its Link click,
+    the code asked for. Booleans only; issues nothing."""
+    if request is None:
+        return {"linked": bool(linked), "connected": bool(connected), "paired": False, "link": False, "code": False,
+                "relink": False}
+    return {"linked": bool(linked), "connected": bool(connected), "paired": has_session(request),
+            "link": has_link(request), "code": link_needs_code(request), "relink": link_is_relink(request)}
 
 
 # --- tests --------------------------------------------------------------------------------------------------------
@@ -315,5 +424,6 @@ def _forget_memory_for_tests() -> None:
 def _reset_for_tests() -> None:
     global _code, _code_expires, _wrong, _reissues, _locked, _last_wrong_at, _sessions, _issued
     with _lock:
+        _links.clear()
         _code, _code_expires, _wrong, _reissues, _locked, _last_wrong_at, _sessions = None, 0.0, 0, 0, False, -1e18, None
         _issued = False

@@ -13,7 +13,6 @@
  *   comcon_config.json (in AppData)  →  server_url  (ws://host:port/...)
  *        ↓  api_routes.py derives dashboard_url
  *   GET /comcon/status  →  { dashboard_url: "http://host:port" }   (401 until this browser is paired)
- *   GET /comcon/open-dashboard  →  the node opens the dashboard, signed in, in this computer's browser
  *
  * Config lives in platform AppData (survives reinstall/update):
  *   Win: %APPDATA%/Comcon/  |  Mac: ~/Library/Application Support/Comcon/  |  Linux: ~/.config/Comcon/
@@ -70,8 +69,6 @@ let _telemetryEnabled = true;  // default, updated from status
 let _statusInterval  = null;   // setInterval handle for fetchStatus polling
 let _welcomeShown    = false;  // prevent repeat auto-open per page load
 let _paired          = null;   // 2.3.89: null = unknown, false = /comcon/status answered 401 (pairing_required)
-let _wasPaired       = false;  // this page was paired before (the session ended since: P16)
-let _pairShown       = false;  // auto-open the pairing box once per page load
 
 // 2.3.89 pairing + model-server words (approved 2026-12-03).
 const PAIR_COPY = {
@@ -86,21 +83,17 @@ const PAIR_COPY = {
     renewed:    "Too many wrong codes. A new code is in the terminal window.",                    // P10
     locked:     "Too many wrong codes. Restart ComfyUI to get a new code.",                       // P11
     wait:       "Please wait a moment, then try again.",                                          // P12
-    paired:     "This browser is paired.",                                                        // P13
-    unpair:     "Unpair this browser",                                                            // P14
-    another:    "Pair another browser",                                                           // P15
-    newCode:    "A new code is in the terminal window.",                                          // P15
-    ended:      "Pair this browser again to keep using Comcon here.",                             // P16
+};
+// 2.3.90 SIMPLE LINK: the sign-in is the pairing; the code box above is only the
+// fallback for a never-linked ComfyUI opened from another computer.
+const LINK_COPY = {
+    button:  "Link and open dashboard",
+    signOut: "Sign out",
+    linked:  "This ComfyUI is linked.",
+    unlink:  "To unlink, remove this worker in the dashboard.",
 };
 const PAIR_ERROR = { wrong: PAIR_COPY.wrong, expired: PAIR_COPY.expired, renewed: PAIR_COPY.renewed,
                      locked: PAIR_COPY.locked, wait: PAIR_COPY.wait, no_code: PAIR_COPY.expired };
-const LLM_HOSTS_COPY = {
-    label:  "Model servers on your network",                                                      // P17
-    help:   "Comi may use a model server on this computer. To use one on another computer, add its address here.", // P18
-    field:  "One address per line, for example 192.168.0.20",                                    // P19
-    save:   "Save",                                                                               // P20
-    refused: "Enter only a host name or IP address, without http:// or a port.",                  // P21
-};
 const WELCOME_SEEN_KEY = "comcon_welcome_seen";
 
 // Browser storage can be blocked (private window, policy): then the overlay
@@ -119,7 +112,11 @@ const STATE_LOGIN      = "login";
 const STATE_REGISTER   = "register";
 const STATE_LOADING    = "loading";
 const STATE_HOME       = "home";       // signed in + paired: the Comcon card
-const STATE_PAIR       = "pair";       // 2.3.89: this browser is not paired
+const STATE_PAIR       = "pair";       // the code fallback (never-linked worker, browser on another computer)
+const STATE_LINK       = "link";       // 2.3.90: a confirmed sign-in waits for the Link click (no other signed-in state)
+const STATE_LINKED     = "linked";     // a linked worker, this browser has no session (it never signed in here)
+let _relink            = false;  // the waiting link re-links a machine linked before (sign-in answer / pair/state)
+let _workerLinked      = null;   // pair/state "linked" (no account detail), read once per page load
 const STATE_ERROR      = "error";
 const STATE_VERIFY     = "verify";
 const STATE_REMOTE     = "remote";
@@ -139,9 +136,17 @@ async function fetchStatus() {
     try {
         const r = await fetch("/comcon/status");
         if (r.status === 401) {
-            // 2.3.89: every panel route needs this browser's pairing session first.
+            // every panel route needs this browser's session (2.3.90: only from a sign-in here + the Link click);
+            // pair/state says, with no account detail, whether this worker is linked and connected (the logo dot)
+            try {
+                const ps = await fetch("/comcon/pair/state").then(r2 => r2.json());
+                _workerLinked = ps.linked === true;
+                _connected = typeof ps.connected === "boolean" ? ps.connected : null;
+            } catch (_) {
+                if (_workerLinked === null) _workerLinked = false;
+                _connected = null;
+            }
             _paired = false;
-            if (_overlayEl && _currentState !== STATE_PAIR) renderOverlayState(STATE_PAIR);
             updateStatusDot();
             return false;
         }
@@ -173,7 +178,6 @@ async function fetchStatus() {
         }
         const d = await r.json();
         _paired = true;
-        _wasPaired = true;
         _dashboardUrl    = d.dashboard_url    || "";
         _connected       = d.connected        || false;
         _connectionDetail = d.connection_detail || "";
@@ -212,8 +216,9 @@ function updateStatusDot() {
     if (!dot) return;
     dot.title = _connected === true ? "" : (CONNECTION_DETAIL_TEXT[_connectionDetail] || "Disconnected from comcon.run");
     if (_connected === true) {
-        // No problem — hide the dot entirely
-        dot.style.display = "none";
+        // Connected — green (green connected, red disconnected, grey only while unknown)
+        dot.style.display = "block";
+        dot.style.background = "#22c55e";
     } else if (_connected === false) {
         // Disconnected — show red
         dot.style.display = "block";
@@ -640,7 +645,7 @@ function buildWelcomeState() {
 
     const sub = document.createElement("div");
     sub.className = "cc-auth-body-text";
-    sub.textContent = "Batch generations, remote monitoring, and more \u2014 right from your browser.";
+    sub.textContent = "Batch generations, remote monitoring and more, right from your browser.";
     el.appendChild(sub);
 
     const btnStart = document.createElement("button");
@@ -753,6 +758,12 @@ function renderOverlayState(nextState, opts = {}) {
         case STATE_PAIR:
             _overlayEl.appendChild(buildPairState(opts));
             break;
+        case STATE_LINK:
+            _overlayEl.appendChild(buildLinkState());
+            break;
+        case STATE_LINKED:
+            _overlayEl.appendChild(buildLinkedState());
+            break;
         case STATE_REMOTE:
             _overlayEl.appendChild(buildRemoteState(opts && opts.url));
             break;
@@ -768,19 +779,14 @@ function showLoginForm(tab) {
     renderOverlayState(tab === "register" ? STATE_REGISTER : STATE_LOGIN);
 }
 
-// 2.3.89: the dashboard is never framed here. The node opens it, signed in, in this computer's browser
-// (GET /comcon/open-dashboard keeps the one-time sign-in link out of this page); a machine without a browser
-// the node can open gets the plain dashboard in a new tab from here.
-async function openDashboardTab() {
-    let status = null;
-    try {
-        const r = await fetch("/comcon/open-dashboard");
-        if (r.status === 401) { _paired = false; renderOverlayState(STATE_PAIR); return; }
-        status = (await r.json()).status;
-    } catch (_) { status = null; }
-    if (status !== "opened" && status !== "opened_plain" && status !== "opened_login") {
-        window.open(_dashboardUrl || `${DEFAULT_DASHBOARD_ORIGIN}/dashboard`, "_blank", "noopener,noreferrer");
-    }
+// 2.3.90: Open dashboard is a plain link to comcon.run -- no token handoff and no token in any URL; the user's own
+// browser session is used, or they sign in on comcon.run as usual.
+function dashboardHref() {
+    return _dashboardUrl || `${DEFAULT_DASHBOARD_ORIGIN}/dashboard`;
+}
+
+function openDashboardTab() {
+    window.open(dashboardHref(), "_blank", "noopener,noreferrer");
     closeOverlay();
 }
 
@@ -812,7 +818,7 @@ async function openOverlay() {
 // The one choice of what the open overlay shows: the pairing box, the sign-in states, else the Comcon card.
 async function showForCurrentState() {
     if (await fetchStatus() === false) {
-        if (_paired === false && _currentState !== STATE_PAIR) renderOverlayState(STATE_PAIR);
+        if (_paired === false) renderOverlayState(await _unpairedState());
         return;
     }
 
@@ -833,8 +839,29 @@ async function showForCurrentState() {
     renderOverlayState(STATE_HOME);
 }
 
+// A browser without a session: the Link click after a confirmed sign-in, the code box when the node asked for
+// it (never-linked worker, browser on another computer), else the usual sign-in.
+async function _unpairedState() {
+    try {
+        const ps = await fetch("/comcon/pair/state").then(r => r.json());
+        if (ps.code) return STATE_PAIR;          // step 2.5: the code before the Link click
+        if (ps.link) { _relink = ps.relink === true; return STATE_LINK; }
+        if (ps.linked) return STATE_LINKED;      // linked worker, this browser has no session: no Sign out here
+    } catch (_) { /* the sign-in */ }
+    return STATE_WELCOME;
+}
+
+// 2.3.90: signing in here exists only to link this worker. Not linked = signed out: closing the panel or
+// leaving the page drops the waiting link (POST /comcon/unpair drops the session and the link cookie).
+function _dropLink() {
+    try { navigator.sendBeacon ? navigator.sendBeacon("/comcon/unpair") : fetch("/comcon/unpair", { method: "POST", keepalive: true }); }
+    catch (_) { /* the link expires by itself */ }
+}
+window.addEventListener("pagehide", () => { if (_currentState === STATE_LINK && _paired !== true) _dropLink(); });
+
 function closeOverlay() {
     if (!_overlayEl) return;
+    if (_currentState === STATE_LINK && _paired !== true) _dropLink();
     document.removeEventListener("keydown", _overlayEl._onKey);
     _overlayEl.remove();
     _overlayEl = null;
@@ -954,15 +981,11 @@ function buildAuthForm(defaultTab = "login", initialError = "") {
                     return;
                 }
 
-                // Popup closed — check if login succeeded by fetching status
+                // Popup closed — a confirmed sign-in left the Link step (or the node asked for the code)
                 try {
-                    const sr = await fetch("/comcon/status").then(r2 => r2.json());
-                    if (sr.logged_in) {
-                        renderOverlayState(STATE_LOADING, {
-                            text: `Connecting with ${provider === "google" ? "Google" : "GitHub"}…`
-                        });
-                        await fetchStatus();
-                        _transitionToDashboard();
+                    const next = await _unpairedState();
+                    if (next !== STATE_WELCOME) {
+                        renderOverlayState(next);
                     } else {
                         btn.disabled = false;
                         btn.style.opacity = "";
@@ -1077,6 +1100,11 @@ function buildAuthForm(defaultTab = "login", initialError = "") {
                 return;
             }
 
+            if (d.link) {
+                _relink = d.relink === true;
+                renderOverlayState(d.code ? STATE_PAIR : STATE_LINK);   // the code only for a never-linked LAN worker
+                return;
+            }
             // Success — refresh status to get cloud_token, then transition to dashboard
             await fetchStatus();
             await _transitionToDashboard();
@@ -1171,6 +1199,65 @@ function buildRemoteState(url) {
 }
 
 // 2.3.89: the pairing box (POST /comcon/pair). The code is never in a page or an answer: only in the terminal.
+// 2.3.90: one click after a sign-in the Comcon server confirmed for this worker; it makes this browser's session.
+function buildLinkState() {
+    const el = document.createElement("div");
+    el.className = "cc-auth-panel";
+    el.appendChild(_logoRow());
+    if (_relink) {                                  // linked before this sign-in: the server re-linked it already
+        const line = document.createElement("div");
+        line.className = "cc-auth-body-text";
+        line.textContent = LINK_COPY.linked;
+        el.appendChild(line);
+    }
+    const btn = document.createElement("button");
+    btn.className = "cc-btn-primary";
+    btn.textContent = _relink ? "Open dashboard" : LINK_COPY.button;
+    btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        const tab = window.open("", "_blank");          // inside the click, so no popup blocker; filled in below
+        if (tab) tab.opener = null;
+        try {
+            const r = await fetch("/comcon/link", { method: "POST" });
+            if (r.ok) {
+                _paired = true;
+                await fetchStatus();
+                if (tab) tab.location.href = dashboardHref(); else window.open(dashboardHref(), "_blank", "noopener,noreferrer");
+                closeOverlay();                 // linked: the panel shows Open dashboard next time
+                return;
+            }
+        } catch (_) { /* back to the sign-in */ }
+        if (tab) tab.close();
+        renderOverlayState(STATE_WELCOME);
+    });
+    el.appendChild(btn);
+    const signOut = document.createElement("button");
+    signOut.className = "cc-btn-secondary";
+    signOut.textContent = LINK_COPY.signOut;
+    signOut.addEventListener("click", async () => { _dropLink(); renderOverlayState(await _unpairedState()); });
+    el.appendChild(signOut);
+    return el;
+}
+
+// A linked worker in a browser without a session: nothing to sign in to here, and no account detail is shown.
+function buildLinkedState() {
+    const el = document.createElement("div");
+    el.className = "cc-auth-panel";
+    el.appendChild(_logoRow());
+    const line = document.createElement("div");
+    line.className = "cc-auth-body-text";
+    line.textContent = LINK_COPY.linked;
+    const open = document.createElement("button");
+    open.className = "cc-btn-primary";
+    open.textContent = "Open dashboard";
+    open.addEventListener("click", () => { window.open(dashboardHref(), "_blank", "noopener,noreferrer"); });
+    const note = document.createElement("div");
+    note.className = "cc-auth-note";
+    note.textContent = LINK_COPY.unlink;
+    el.append(line, open, note);
+    return el;
+}
+
 function buildPairState() {
     const el = document.createElement("div");
     el.className = "cc-auth-panel";
@@ -1181,12 +1268,6 @@ function buildPairState() {
     title.textContent = PAIR_COPY.title;
     el.appendChild(title);
 
-    if (_wasPaired) {
-        const ended = document.createElement("div");
-        ended.className = "cc-auth-body-text";
-        ended.textContent = PAIR_COPY.ended;
-        el.appendChild(ended);
-    }
 
     const body = document.createElement("div");
     body.className = "cc-auth-body-text";
@@ -1226,6 +1307,9 @@ function buildPairState() {
             });
             if (r.ok) {
                 _paired = true;
+                let linkWaits = false;
+                try { linkWaits = (await fetch("/comcon/pair/state").then(r2 => r2.json())).link === true; } catch (_) {}
+                if (linkWaits) { renderOverlayState(STATE_LINK); return; }   // then "Link and open dashboard"
                 await showForCurrentState();
                 return;
             }
@@ -1254,12 +1338,16 @@ function buildPairState() {
     return el;
 }
 
-// Signed in + paired: Open dashboard (a new tab, through the node), this browser's pairing, and the model
-// servers this worker may dial (GET/POST /comcon/llm-hosts; the server's choice must be on this list).
+// Signed in (2.3.90): Open dashboard (a new tab, through the node) and Sign out (ends this browser's session).
 function buildHomeState() {
     const el = document.createElement("div");
     el.className = "cc-auth-panel";
     el.appendChild(_logoRow());
+
+    const linked = document.createElement("div");
+    linked.className = "cc-auth-body-text";
+    linked.textContent = LINK_COPY.linked;
+    el.appendChild(linked);
 
     const open = document.createElement("button");
     open.className = "cc-btn-primary";
@@ -1267,84 +1355,20 @@ function buildHomeState() {
     open.addEventListener("click", () => { void openDashboardTab(); });
     el.appendChild(open);
 
-    const paired = document.createElement("div");
-    paired.className = "cc-auth-body-text";
-    paired.textContent = PAIR_COPY.paired;
-    el.appendChild(paired);
-
-    const unpair = document.createElement("button");
-    unpair.className = "cc-btn-secondary";
-    unpair.textContent = PAIR_COPY.unpair;
-    unpair.addEventListener("click", async () => {
+    const signOut = document.createElement("button");
+    signOut.className = "cc-btn-secondary";
+    signOut.textContent = LINK_COPY.signOut;
+    signOut.addEventListener("click", async () => {
+        // as in 2.3.88: Sign out signs this worker out of the account (the worker goes offline, keeps its machine
+        // identity; signing in again re-links it) and ends every browser session here (auth/logout)
+        try { await fetch("/comcon/auth/logout", { method: "POST" }); } catch (_) {}
         try { await fetch("/comcon/unpair", { method: "POST" }); } catch (_) {}
         _paired = false;
-        _wasPaired = false;
-        renderOverlayState(STATE_PAIR);
+        _loggedIn = false;
+        renderOverlayState(await _unpairedState());
     });
-    el.appendChild(unpair);
+    el.appendChild(signOut);
 
-    const another = document.createElement("button");
-    another.className = "cc-btn-secondary";
-    another.textContent = PAIR_COPY.another;
-    const newCode = document.createElement("div");
-    newCode.className = "cc-auth-note";
-    newCode.style.display = "none";
-    newCode.textContent = PAIR_COPY.newCode;
-    another.addEventListener("click", async () => {
-        try {
-            const r = await fetch("/comcon/pair/new-code", { method: "POST" });
-            if (r.ok) newCode.style.display = "block";
-        } catch (_) {}
-    });
-    el.append(another, newCode);
-
-    const label = document.createElement("div");
-    label.className = "cc-auth-headline";
-    label.textContent = LLM_HOSTS_COPY.label;
-    const help = document.createElement("div");
-    help.className = "cc-auth-note";
-    help.textContent = LLM_HOSTS_COPY.help;
-    const hosts = document.createElement("textarea");
-    hosts.className = "cc-auth-input";
-    hosts.rows = 3;
-    hosts.spellcheck = false;
-    hosts.placeholder = LLM_HOSTS_COPY.field;
-    hosts.setAttribute("aria-label", LLM_HOSTS_COPY.label);
-    const refused = document.createElement("div");
-    refused.className = "cc-auth-error";
-    refused.setAttribute("role", "alert");
-    refused.style.display = "none";
-    refused.textContent = LLM_HOSTS_COPY.refused;
-    const save = document.createElement("button");
-    save.className = "cc-btn-secondary";
-    save.textContent = LLM_HOSTS_COPY.save;
-    save.addEventListener("click", async () => {
-        save.disabled = true;
-        refused.style.display = "none";
-        try {
-            const r = await fetch("/comcon/llm-hosts", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ hosts: hosts.value.split("\n").map((h) => h.trim()).filter(Boolean) }),
-            });
-            const d = await r.json();
-            if (r.ok && Array.isArray(d.hosts)) hosts.value = d.hosts.join("\n");
-            else refused.style.display = "block";
-        } catch (_) {
-            refused.style.display = "block";
-        }
-        save.disabled = false;
-    });
-    el.append(label, help, hosts, refused, save);
-    fetch("/comcon/llm-hosts").then((r) => (r.ok ? r.json() : null)).then((d) => {
-        if (d && Array.isArray(d.hosts)) hosts.value = d.hosts.join("\n");
-    }).catch(() => {});
-
-    const closeBtn = document.createElement("button");
-    closeBtn.className = "cc-btn-secondary";
-    closeBtn.textContent = "Close";
-    closeBtn.addEventListener("click", () => closeOverlay());
-    el.appendChild(closeBtn);
     return el;
 }
 
@@ -1417,6 +1441,13 @@ function sidebarSlot(el) {
     return el;
 }
 
+// The logo dot shows from page load: buildButton() colours it before the button is in the DOM, so
+// once it is, colour it and ask for the state now (the 10-s poll keeps it current).
+function _dotFromLoad() {
+    updateStatusDot();
+    void fetchStatus();
+}
+
 function tryInjectButton() {
     if (_injected && document.getElementById("cc-btn")) return true;
     _injected = false;
@@ -1436,6 +1467,7 @@ function tryInjectButton() {
     if (templateBtn) {
         sidebarSlot(templateBtn).insertAdjacentElement("afterend", btn);
         _injected = true;
+        _dotFromLoad();
         return true;
     }
 
@@ -1449,6 +1481,7 @@ function tryInjectButton() {
     if (sidebar) {
         sidebar.appendChild(btn);
         _injected = true;
+        _dotFromLoad();
         return true;
     }
 
@@ -1500,19 +1533,9 @@ app.registerExtension({
             }, 250);
         }
 
-        // 2.3.89: an unpaired browser gets the pairing box once per page load (the panel and workflow sync
-        // need it; jobs keep running without it).
-        if (_paired === false && !_pairShown) {
-            _pairShown = true;
-            setTimeout(() => {
-                if (!_overlayEl) openOverlay();
-            }, 800);
-            return;
-        }
-
         // Auto-open the welcome overlay ONCE per browser while not signed in, so a
         // new user finds Comcon; after that only the sidebar button opens it.
-        if (!_welcomeShown && !_loggedIn && !welcomeSeen()) {
+        if (!_welcomeShown && !_loggedIn && !_workerLinked && !welcomeSeen()) {
             _welcomeShown = true;
             markWelcomeSeen();
             setTimeout(() => {

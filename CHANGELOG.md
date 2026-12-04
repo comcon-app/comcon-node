@@ -3,6 +3,12 @@ All notable changes to comcon-node. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [2.3.90] - 2026-12-04
+### Changed
+- Signing in is the pairing: sign in in the Comcon panel (email, Google or GitHub), click **Link and open dashboard**, and the panel works in this browser until **Sign out**. The node links the browser only after the Comcon server confirms that your account owns this worker; another account is refused. No pairing code at start; it is asked for only when a never-linked ComfyUI is opened from another computer.
+- Removed from the panel: "Pair another browser", "Unpair this browser" and "Model servers on your network" (list them in `comcon_config.json` as `llm_allowed_hosts`, see README).
+- **Sign out** signs this ComfyUI out of your account, as before 2.3.89: the worker goes offline until you sign in again. **Open dashboard** opens comcon.run as a plain link; you use your browser's own comcon.run sign-in.
+
 ## [2.3.89] - 2026-12-03
 ### Security
 - The Comcon panel works only in a browser you paired with this ComfyUI: the node writes a pairing code to the terminal ComfyUI was started from (and to a file only your user can read), you type it once in the panel. Without pairing, every panel route answers 401 and returns no account details. The code is never written to ComfyUI's own log.

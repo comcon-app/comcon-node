@@ -16,8 +16,8 @@ Map of this file:
                         set-close-after-render, probe-freshness, probe-result
     page commands       pending-command, command-claim, command-ack
     panel               status, auth login/register/logout, oauth start/callback,
-                        sync-ready, reconnect, telemetry-preview, open-dashboard,
-                        pair, pair/state, pair/new-code, unpair, llm-hosts
+                        sync-ready, reconnect, telemetry-preview,
+                        pair, pair/state, link, unpair
     signed media        upload-media, image (+ their OPTIONS)
     ComfyUI itself      left as ComfyUI sets it (2.3.89: no origin-check or CSP patch)
 """
@@ -189,7 +189,6 @@ from ..core.utils import (
 from ..core import state
 from ..core.redact import redact
 # The ONE way the node opens a browser.
-from ..core.open_tab import open_url_in_gui_browser as _open_url_in_browser
 
 from ..core import telemetry
 
@@ -219,7 +218,7 @@ _mint_disabled_warned: bool = False
 _stale_credentials_cleared: bool = False
 
 
-def _register_worker_after_login(server_url: str, jwt: Optional[str] = None) -> None:
+def _register_worker_after_login(server_url: str, jwt: Optional[str] = None) -> Optional[str]:
     """
     Register or update this worker to the logged-in user's account.
 
@@ -231,7 +230,8 @@ def _register_worker_after_login(server_url: str, jwt: Optional[str] = None) -> 
     no JWT (a re-registration not driven by an interactive login) mints one on
     demand from the durable worker_token instead of reading a stored JWT.
 
-    No silent failures: all errors are logged explicitly.
+    No silent failures: all errors are logged explicitly. Returns "ok" when the server accepted this worker for
+    the account, "taken" on its 409 (another account owns it), else None.
     """
     try:
         # Get machine_id from local DB
@@ -383,6 +383,7 @@ def _register_worker_after_login(server_url: str, jwt: Optional[str] = None) -> 
                 diag.warning(
                     "[Comcon] Could not persist registered worker_id: %s", exc,
                 )
+        return "ok"
 
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
@@ -395,15 +396,54 @@ def _register_worker_after_login(server_url: str, jwt: Optional[str] = None) -> 
             "[Comcon] Worker registration failed (code=%d): %s",
             exc.code, msg,
         )
+        return "taken" if exc.code == 409 else None
 
     except Exception as exc:
         diag.error("[Comcon] Worker registration error: %s", exc)
+    return None
 
 
-async def _register_worker_after_login_async(server_url: str, jwt: str) -> None:
-    """Non-blocking wrapper for _register_worker_after_login. Use inside async handlers."""
+LINK_TAKEN_MESSAGE = "This ComfyUI is linked to another Comcon account."
+
+
+async def _confirm_sign_in_for_this_worker(server_url: str, jwt: str, email: str, tier: str) -> Optional[str]:
+    """THE sign-in-is-the-link step (node 2.3.90, core/pairing.py): the server must accept THIS worker for the
+    signed-in account (it answers 409 when another account owns it). Nothing of the sign-in (e-mail, tier, JWT) is
+    kept unless it did: "ok", "taken" or None (could not confirm). Login, register and the OAuth callback all
+    come here."""
+    if not jwt:
+        return None
+    worker_token = load_config().get("worker_token", "")
+    if is_placeholder_token(worker_token):
+        import secrets as _secrets
+        worker_token = _secrets.token_urlsafe(32)
+        save_config_field("worker_token", worker_token)        # machine identity only, not the account
+        diag.info("[Comcon] Generated new machine identity token (first-time setup)")
     loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, _register_worker_after_login, server_url, jwt)
+    outcome = await loop.run_in_executor(None, _register_worker_after_login, server_url, jwt)
+    if outcome != "ok":
+        return outcome
+    old_email = (load_config().get("user_email") or "").strip().lower()
+    if email and old_email and old_email != email.strip().lower():
+        from ..core import pairing
+        pairing.clear_sessions()           # another account now owns this worker: old browsers sign in again
+    if email:
+        save_config_field("user_email", email)
+    save_config_field("user_tier", tier)
+    _seed_worker_jwt_cache(jwt)          # memory only; the refresh_token is never kept
+    _ensure_result_sync_started(worker_token)
+    # the WS reconnects with the (possibly new) worker_token
+    with state.ws_lock:
+        old_ws = state.ws_instance
+    if old_ws:
+        try:
+            old_ws.close()
+        except Exception as exc:
+            diag.debug("[Comcon] Could not close existing WS after sign-in -- will reconnect: %s", exc)
+    state.connection_state = ConnectionState.ACTIVE
+    state.ws_consecutive_failures = 0
+    state.wake_event.set()
+    return "ok"
 
 
 def _ensure_result_sync_started(worker_token: str) -> None:
@@ -1443,8 +1483,23 @@ def register_routes():
         resp.headers["Vary"] = "Origin"
         return resp
 
+    def _linked_answer(outcome: Optional[str], body: dict, needs_code: bool = False, relink: bool = False):
+        """The JSON answer of a sign-in: the link cookie only on the server's yes."""
+        from ..core import pairing
+        if outcome == "taken":
+            return _aio_web.json_response({"error": LINK_TAKEN_MESSAGE}, status=409)
+        if outcome != "ok":
+            return _aio_web.json_response({"error": "Sign-in failed. Please try again."}, status=502)
+        resp = _aio_web.json_response(dict(body, ok=True, link=True, code=needs_code, relink=relink))
+        pairing.start_link(resp, needs_code, relink)
+        return resp
+
+
     async def _handle_auth_login(request):
-        """POST /comcon/auth/login -- proxy login to Comcon cloud and persist token."""
+        """POST /comcon/auth/login -- proxy login to Comcon cloud; the link only on the server's yes (2.3.90)."""
+        from ..core import pairing
+        needs_code = pairing.code_required(request, load_config())   # before the sign-in registers the worker
+        relink = bool(load_config().get("worker_id"))                  # this machine was linked before
         try:
             body = await request.json()
         except Exception:
@@ -1470,62 +1525,10 @@ def register_routes():
                 {"Content-Type": "application/json", "User-Agent": _COMCON_UA},
             )
 
-            tier = resp_data.get("tier", "free")
-            jwt = resp_data.get("jwt", "")
-
-            save_config_field("user_email", email)
-            save_config_field("user_tier", tier)
-            # the login JWT is held in memory only and re-enables minting.
-            # It is never written to comcon_config.json, and the browser-class
-            # refresh_token is intentionally discarded (not persisted).
-            if jwt:
-                _seed_worker_jwt_cache(jwt)
-            # Decision 4 (Option A): Reuse existing worker_token if this machine is already
-            # registered. Only generate a new token on first-time setup (no existing token).
-            # Rotating tokens on every login causes fragile reconnect races during backend restarts.
-            existing_worker_token = load_config().get("worker_token", "")
-            if not is_placeholder_token(existing_worker_token):
-                unique_worker_token = existing_worker_token
-                diag.info("[Comcon] Reusing existing machine identity token (stable across logins)")
-            else:
-                import secrets as _secrets
-                unique_worker_token = _secrets.token_urlsafe(32)
-                save_config_field("worker_token", unique_worker_token)
-                diag.info("[Comcon] Generated new machine identity token (first-time setup)")
-
-            # Ensure the result-sync queue is running now that we have a
-            # valid token. On first-time setup no token existed at startup, so
-            # the queue was never started and results would sit unsynced until
-            # the next full restart.
-            _ensure_result_sync_started(unique_worker_token)
-
-            # After successful login with JWT, register this worker to the user's account.
-            # Uses the unique worker_token just generated.
-            if jwt:
-                await _register_worker_after_login_async(server_url, jwt)
-
-            # Force-close existing WS so it reconnects with the new worker_token.
-            # Without this, the WS stays connected with the old/placeholder token
-            # and the newly registered worker never appears online.
-            with state.ws_lock:
-                old_ws = state.ws_instance
-            if old_ws:
-                try:
-                    old_ws.close()
-                except Exception as exc:
-                    diag.debug("[Comcon] Could not close existing WS during login -- will reconnect: %s", exc)
-
-            # Wake the WS state machine — login provides valid credentials,
-            # so transition from DISABLED/DORMANT to ACTIVE.
-            state.connection_state = ConnectionState.ACTIVE
-            state.ws_consecutive_failures = 0
-            state.wake_event.set()
-
-            return _aio_web.json_response({
-                "ok": True,
-                "tier": tier,
-                "email": email,
-            })
+            outcome = await _confirm_sign_in_for_this_worker(
+                server_url, resp_data.get("jwt", ""), email, resp_data.get("tier", "free"))
+            return _linked_answer(outcome, {"tier": resp_data.get("tier", "free"), "email": email}, needs_code,
+                                  relink)
 
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
@@ -1542,6 +1545,9 @@ def register_routes():
 
     async def _handle_auth_register(request):
         """POST /comcon/auth/register -- proxy registration to Comcon cloud and persist token."""
+        from ..core import pairing
+        needs_code = pairing.code_required(request, load_config())   # before the sign-in registers the worker
+        relink = bool(load_config().get("worker_id"))                  # this machine was linked before
         try:
             body = await request.json()
         except Exception:
@@ -1572,46 +1578,10 @@ def register_routes():
             if resp_data.get("status") == "verify_email_sent":
                 return _aio_web.json_response({"ok": True, "verify_email": True, "email": email})
 
-            tier = resp_data.get("tier", "free")
-            jwt = resp_data.get("jwt", "")
-
-            save_config_field("user_email", email)
-            save_config_field("user_tier", tier)
-            import secrets as _secrets
-            unique_worker_token = _secrets.token_urlsafe(32)
-            save_config_field("worker_token", unique_worker_token)
-            # hold the registration JWT in memory only; never persist it.
-            if jwt:
-                _seed_worker_jwt_cache(jwt)
-
-            # Start the result-sync queue now that a token exists (see the
-            # login handler; first-time setup has no token at ComfyUI startup).
-            _ensure_result_sync_started(unique_worker_token)
-
-            # After successful registration with JWT, register this worker to the user's account.
-            if jwt:
-                await _register_worker_after_login_async(server_url, jwt)
-
-            # Force-close existing WS so it reconnects with the new worker_token.
-            with state.ws_lock:
-                old_ws = state.ws_instance
-            if old_ws:
-                try:
-                    old_ws.close()
-                except Exception as exc:
-                    diag.debug("[Comcon] Could not close existing WS during registration -- will reconnect: %s", exc)
-
-            # Wake the WS state machine — registration provides valid credentials,
-            # so transition from DISABLED/DORMANT to ACTIVE.
-            state.connection_state = ConnectionState.ACTIVE
-            state.ws_consecutive_failures = 0
-            state.wake_event.set()
-
-            return _aio_web.json_response({
-                "ok": True,
-                "tier": tier,
-                "email": email,
-            })
+            outcome = await _confirm_sign_in_for_this_worker(
+                server_url, resp_data.get("jwt", ""), email, resp_data.get("tier", "free"))
+            return _linked_answer(outcome, {"tier": resp_data.get("tier", "free"), "email": email}, needs_code,
+                                  relink)
 
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
@@ -1791,49 +1761,26 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
             diag.error("[Comcon] OAuth exchange returned no JWT: %s", list(resp_data.keys()))
             return _oauth_result_page(False, "Sign-in failed. Please try again.")
 
-        # hold the OAuth JWT in memory only; the refresh_token is discarded.
-        _seed_worker_jwt_cache(jwt_token)
-
         try:
             import base64 as _b64
             payload_b64 = jwt_token.split('.')[1]
             payload_b64 += '=' * (4 - len(payload_b64) % 4)
             payload = json.loads(_b64.urlsafe_b64decode(payload_b64))
-            email = payload.get("email", "")
-            tier = payload.get("tier", "free")
-            if email:
-                save_config_field("user_email", email)
-            save_config_field("user_tier", tier)
+            email, tier = payload.get("email", ""), payload.get("tier", "free")
         except Exception:
-            email = ""
-
-        # Reuse or generate worker_token (stable machine identity)
-        existing_wt = cfg.get("worker_token", "")
-        if not is_placeholder_token(existing_wt):
-            diag.info("[Comcon] OAuth callback: reusing existing machine identity token")
-        else:
-            import secrets as _secrets
-            existing_wt = _secrets.token_urlsafe(32)
-            save_config_field("worker_token", existing_wt)
-            diag.info("[Comcon] OAuth callback: generated new machine identity token")
-
-        # Register worker in background (non-blocking)
-        await loop.run_in_executor(None, _register_worker_after_login, server_url, jwt_token)
-
-        # Wake the WS connection
-        with state.ws_lock:
-            old_ws = state.ws_instance
-        if old_ws:
-            try:
-                old_ws.close()
-            except Exception as exc:
-                diag.debug("[Comcon] Could not close existing WS during OAuth callback: %s", exc)
-        state.connection_state = ConnectionState.ACTIVE
-        state.ws_consecutive_failures = 0
-        state.wake_event.set()
-
+            email, tier = "", "free"
+        from ..core import pairing
+        needs_code = pairing.code_required(request, cfg)        # before the sign-in registers the worker
+        relink = bool(cfg.get("worker_id"))                      # this machine was linked before
+        outcome = await _confirm_sign_in_for_this_worker(server_url, jwt_token, email, tier)
+        if outcome == "taken":
+            return _oauth_result_page(False, LINK_TAKEN_MESSAGE)
+        if outcome != "ok":
+            return _oauth_result_page(False, "Sign-in failed. Please try again.")
         diag.info("[Comcon] OAuth callback: login complete for account %s", redact(email))
-        return _oauth_result_page(True, f"Signed in as {email}" if email else "Signed in successfully")
+        resp = _oauth_result_page(True, f"Signed in as {email}" if email else "Signed in successfully")
+        pairing.start_link(resp, needs_code, relink)
+        return resp
 
     async def _handle_pair(request):
         """POST /comcon/pair {"code"} -- pairing itself (core/pairing.py). The answer is one fixed word per state,
@@ -1851,45 +1798,35 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
         return resp
 
     async def _handle_pair_state(request):
-        """GET /comcon/pair/state -- {"paired": bool}, nothing else (core/pairing.public_state)."""
+        """GET /comcon/pair/state -- booleans only (core/pairing.public_state): is this worker linked, and this
+        browser's own step. Never a session, an e-mail or any account detail: no session without a sign-in."""
         from ..core import pairing
-        return _aio_web.json_response(pairing.public_state(request))
+        cfg = load_config()
+        # linked = registered AND signed in (Sign out and a dashboard removal both clear the sign-in, as in 2.3.88);
+        # only the boolean leaves this handler
+        linked = bool(cfg.get("worker_id") and cfg.get("user_email")) and not is_placeholder_token(
+            cfg.get("worker_token", ""))
+        return _aio_web.json_response(pairing.public_state(request, linked, is_connected()))
 
-    async def _handle_pair_new_code(request):
-        """POST /comcon/pair/new-code -- "Pair another browser" from a PAIRED page: a new code goes to the
-        terminal, never into this answer."""
+    async def _handle_link(request):
+        """POST /comcon/link -- the "Link and open dashboard" click: the link cookie a CONFIRMED sign-in left becomes this
+        browser's session (core/pairing.finish_link)."""
         from ..core import pairing
-        pairing.new_code()
-        return _aio_web.json_response({"ok": True})
+        token = pairing.finish_link(request)
+        if token is None:
+            return _aio_web.json_response({"error": "no_link"}, status=403)
+        resp = _aio_web.json_response({"ok": True})
+        pairing.set_cookie(resp, token)
+        resp.del_cookie(pairing.link_cookie_name(), path=pairing.COOKIE_PATH)
+        return resp
 
     async def _handle_unpair(request):
         from ..core import pairing
         pairing.unpair(request)
         resp = _aio_web.json_response({"ok": True})
         resp.del_cookie(pairing.cookie_name(), path=pairing.COOKIE_PATH)
+        resp.del_cookie(pairing.link_cookie_name(), path=pairing.COOKIE_PATH)
         return resp
-
-    async def _handle_llm_hosts_get(request):
-        """GET /comcon/llm-hosts -- the model servers the owner allowed on THIS worker."""
-        from ..connection.llm_door import allowed_hosts_list
-        return _aio_web.json_response({"hosts": allowed_hosts_list(load_config())})
-
-    async def _handle_llm_hosts_set(request):
-        """POST /comcon/llm-hosts {"hosts": [...]} -- set the list (plain host names / IP addresses only); the
-        server's COMI_LLM_CONFIG may only pick from it."""
-        from ..connection.llm_door import clean_allowed_hosts
-        try:
-            body = await request.json()
-        except Exception:
-            return _aio_web.json_response({"error": "Invalid JSON"}, status=400)
-        rows = body.get("hosts") if isinstance(body, dict) else None
-        if not isinstance(rows, list) or len(rows) > 50:
-            return _aio_web.json_response({"error": "hosts must be a list"}, status=400)
-        good, bad = clean_allowed_hosts(rows)
-        if bad:
-            return _aio_web.json_response({"error": "not_a_host", "refused": bad}, status=400)
-        save_config_field("llm_allowed_hosts", good)
-        return _aio_web.json_response({"hosts": good})
 
     async def _handle_auth_logout(request):
         """POST /comcon/auth/logout -- clear cloud credentials from config."""
@@ -1920,6 +1857,8 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
             except Exception as exc:
                 diag.debug("[Comcon] Could not close existing WS during logout -- ignoring: %s", exc)
 
+        from ..core import pairing
+        pairing.clear_sessions()               # the account left this worker: every browser signs in again
         return _aio_web.json_response({"ok": True})
 
     async def _handle_sync_ready(request):
@@ -1938,56 +1877,6 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
         """GET /comcon/telemetry-preview -- preview what telemetry data would be sent."""
         payload = telemetry.build_payload()
         return _aio_web.json_response(payload)
-
-    async def _handle_open_dashboard(request):
-        """GET /comcon/open-dashboard -- open the Comcon dashboard, logged in, in
-        this worker's browser.
-
-        Only the ComfyUI page on this machine may call it (ComfyUI may listen
-        on the LAN, and the one-time login URL redeems into a full dashboard
-        session). The one-time URL goes ONLY to the local browser it opens; no
-        HTTP response and no log line ever carries it.
-        """
-        # TOKEN_PAGE policy (core/route_policy): only the page reaches this, and
-        # enforce() says whether it carried the proof a one-time login needs.
-        token_ok = bool(request.get("comcon_token_ok"))
-        cfg = load_config()
-        if not token_ok:
-            # The page, but without the positive loopback proof a one-time login
-            # needs (e.g. Docker, LAN-IP view, behind a proxy): open the plain
-            # dashboard; the user signs in there.
-            plain = (cfg.get("server_url", "").strip() or "wss://comcon.run").replace("wss://", "https://").replace("ws://", "http://") + "/dashboard"
-            opened = await asyncio.get_event_loop().run_in_executor(None, _open_url_in_browser, plain)
-            return _aio_web.json_response({"status": "opened_plain" if opened else "no_browser"})
-        server_url = cfg.get("server_url", "").strip()
-
-        # mint a fresh in-memory JWT from the durable worker_token.
-        loop = asyncio.get_event_loop()
-        worker_jwt = await loop.run_in_executor(None, _mint_worker_jwt)
-
-        if not worker_jwt or not server_url:
-            # Not logged in (no mintable JWT) - open the login page (no token).
-            fallback_url = server_url.replace("wss://", "https://").replace("ws://", "http://") if server_url else "https://comcon.run"
-            opened = await loop.run_in_executor(None, _open_url_in_browser, fallback_url)
-            return _aio_web.json_response({"status": "opened_login" if opened else "no_browser"})
-
-        # Try to get a one-time token from backend
-        http_url = server_url.replace("wss://", "https://").replace("ws://", "http://")
-        try:
-            data = await loop.run_in_executor(
-                None, _sync_http_post, f"{http_url}/api/auth/worker-token", b"",
-                {"Authorization": f"Bearer {worker_jwt}", "Content-Type": "application/json", "User-Agent": _COMCON_UA},
-                8,
-            )
-            url = data.get("url", f"{http_url}/dashboard")
-        except Exception as exc:
-            diag.warning("[Comcon] Failed to get worker auth token for dashboard: %s", exc)
-            url = http_url + "/dashboard"
-
-        opened = await loop.run_in_executor(None, _open_url_in_browser, url)
-        # Log without the query string: the one-time token must never reach a log.
-        diag.info("[Comcon] open-dashboard: %s %s", "opened" if opened else "no browser for", url.split("?", 1)[0])
-        return _aio_web.json_response({"status": "opened" if opened else "no_browser"})
 
     def _apply_image_cors(response, server_url, is_options=False):
         """Set the CORS + Private-Network headers the dashboard fetch needs.
@@ -2078,8 +1967,6 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
     # may exist (tests/test_route_policy.py).
     from ..core import route_policy as _route_policy
     _route_policy.warn_if_container()
-    from ..core import pairing as _pairing
-    _pairing.new_code()
     # The interface list is read now and then
     # every 30 s in the background -- the page check only reads the snapshot.
     from ..core.local_origin import start_interface_refresher

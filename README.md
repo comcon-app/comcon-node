@@ -4,6 +4,10 @@
 
 # Your ComfyUI. Anywhere.
 
+<img src="assets/comcon-mobile.gif" alt="Running a ComfyUI batch from a phone with Comcon" width="300">
+
+Run your own ComfyUI from any browser or phone. No port forwarding.
+
 **Batches, schedules and an AI assistant for ComfyUI, running on your own GPU.**
 
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-1e6ff5)](LICENSE)
@@ -144,7 +148,7 @@ Everything below is what the code does. If you find a difference, please report 
 - HTTPS calls to the same server to fetch jobs and report results.
 - Model downloads, only from huggingface.co, only for files listed in `power_tools/allowlist.json` in this release, each checked by size and SHA-256.
 - After a reboot, before it starts ComfyUI again, a plain network check (it opens a connection and sends nothing) to the Comcon server only, for up to 90 seconds. `COMCON_BOOT_NET_WAIT_S=0` turns it off.
-- If you use a local language model with Comi, requests to the model server you choose in Comi settings (only its model API paths, no redirects). That server must be this computer, or a host name or IP address you added under "Model servers on your network" in the Comcon panel on this worker; any other address is refused. An API key you set in `LOCAL_LLM_API_KEY` is sent only to the `LOCAL_LLM_BASE_URL` in the same file (default `http://127.0.0.1:1234`): if your model server is elsewhere, set `LOCAL_LLM_BASE_URL` to it too.
+- If you use a local language model with Comi, requests to the model server you choose in Comi settings (only its model API paths, no redirects). That server must be this computer, or a host name or IP address you list in `comcon_config.json` on this worker, for example `"llm_allowed_hosts": ["192.168.0.20"]` (plain host names or IP addresses only); any other address is refused. An API key you set in `LOCAL_LLM_API_KEY` is sent only to the `LOCAL_LLM_BASE_URL` in the same file (default `http://127.0.0.1:1234`): if your model server is elsewhere, set `LOCAL_LLM_BASE_URL` to it too.
 
 **What it sends to Comcon**
 - To identify your machine: OS, GPU, CPU, RAM, ComfyUI and Python versions, free disk space, and a hashed hardware ID.
@@ -166,7 +170,7 @@ Everything below is what the code does. If you find a difference, please report 
 - After a reboot it waits up to 3 minutes for a missing drive that held your custom nodes or models, so ComfyUI does not start with them missing. `COMCON_BOOT_DRIVE_WAIT_S=0` turns it off.
 - When ComfyUI is started without a terminal, a read-only window shows its output.
 - The node does not change ComfyUI's own security settings (its origin check and page-framing rule stay as ComfyUI sets them).
-- In the Comcon data folder: the environment variables ComfyUI needs to start again, only names on a fixed list and never one that looks like a secret (`comcon_supervisor.json`, readable only by you; the list is in `runtime/launch_env.py`), the small script the login entry runs (`comcon_boot_hook.py`), the current pairing code (`comcon-pairing-code.txt`, removed once a browser pairs) and the paired browsers (`comcon_pair_sessions.json`, only a hash of each, readable only by you).
+- In the Comcon data folder: the environment variables ComfyUI needs to start again, only names on a fixed list and never one that looks like a secret (`comcon_supervisor.json`, readable only by you; the list is in `runtime/launch_env.py`), the small script the login entry runs (`comcon_boot_hook.py`), the pairing code when one was asked for (`comcon-pairing-code.txt`, removed once a browser pairs) and the linked browsers (`comcon_pair_sessions.json`, only a hash of each, readable only by you).
 - Files: the Comcon data folder (settings, sign-in, a local job database, logs up to 3 MB, state files). The images Comcon jobs save get a `comcon` text entry with the job details and workflow, like ComfyUI's own workflow entry.
 
 </details>
@@ -175,14 +179,14 @@ Everything below is what the code does. If you find a difference, please report 
 <summary><b>Connect your account</b></summary>
 <br>
 
-1. Click the Comcon icon in the ComfyUI sidebar. The first time, the panel asks you to pair this browser: type the pairing code from the terminal window ComfyUI was started from (it is also in the file `comcon-pairing-code.txt` in the Comcon data folder). Only someone at this computer can see the code, so no other program or web page can control Comcon. A paired browser stays paired for 30 days without use; **Unpair this browser** in the panel ends it.
+1. Click the Comcon icon in the ComfyUI sidebar and sign in (email, Google or GitHub), then click **Link and open dashboard**. Comcon checks with the server that your account owns this ComfyUI (or links a new one); another account is refused. The panel then works in this browser until you click **Sign out**. Only when this ComfyUI was never linked and you open it from another computer (for example with `--listen`, or in a container) does the panel, after you sign in, also ask for the pairing code from the terminal window ComfyUI was started from (it is also in `comcon-pairing-code.txt` in the Comcon data folder).
 2. No account yet? Choose **Create Account**, open the email we send you and verify your address, then **Log In** in the panel. You can also continue with Google or GitHub.
 3. Open [comcon.run](https://comcon.run): your computer is there and online. That is the sign that everything worked.
 4. Create a project, load a workflow, press **Add row**, type a prompt, then press **Run**.
 
 **ComfyUI on another machine (remote or without a screen):** open its page as `127.0.0.1` through an SSH tunnel, for example `ssh -L 8188:127.0.0.1:8188 user@machine`, then go to `http://127.0.0.1:8188` and sign in there.
 
-The node stores a worker token for this machine in `comcon_config.json` in the Comcon data folder (below), readable only by your user. Signing out in the panel, or removing the worker in the dashboard, disconnects it.
+The node stores a worker token for this machine in `comcon_config.json` in the Comcon data folder (below), readable only by your user. Removing the worker in the dashboard disconnects it. Sign out in the panel signs this ComfyUI out of your account: the worker goes offline until you sign in again.
 
 Comcon data folder:
 | OS | Folder |
@@ -197,7 +201,7 @@ Comcon data folder:
 <summary><b>Turn things off, uninstall</b></summary>
 <br>
 
-- Disconnect: sign out in the Comcon panel.
+- Disconnect: **Sign out** in the Comcon panel (in the browser you signed in with), or remove the worker in the dashboard.
 - Remove the login entry: the dashboard switch above, or `python uninstall.py` in the node folder.
 - Uninstall: with ComfyUI closed, run the uninstaller from the `comcon-node` folder: Windows portable `..\..\..\python_embeded\python.exe uninstall.py` (or double-click `scripts\uninstall.bat`); other installs `python uninstall.py` with the Python that runs ComfyUI. It removes the login entry, stops the Comcon helper, signs this machine out of Comcon and removes it from your workers. Add `--remove-data` to also move the Comcon data folder to the trash. Then delete the `comcon-node` folder.
 

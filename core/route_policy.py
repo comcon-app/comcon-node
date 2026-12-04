@@ -19,11 +19,12 @@ Policies (the verifier for each is `allows()` below):
                secret (set solely by connection/tunnel.make_http_request).
   PAGE, TOKEN_PAGE  first a paired browser (core/pairing cookie), else 401; the
                header and peer checks below are CSRF protection, not the secret.
-  PAIR         the ComfyUI page before it is paired: the pairing itself.
+  PAIR         the ComfyUI page without a session (page checks only): the sign-in, the pairing, the Link click
+               and the tab's own sync calls (web/comcon_sync.js).
   PAGE         the ComfyUI page in this machine's own browser
                (core/local_origin.is_page: browser same-origin proof, rebinding-
                safe Host, peer = this machine or the container's gateway).
-  TOKEN_PAGE   PAGE to enter; the handler may mint a one-time dashboard login
+  TOKEN_PAGE   (no route since 2.3.90: Open dashboard is a plain link) PAGE to enter; the handler may mint a one-time dashboard login
                ONLY if request["comcon_token_ok"] (core/local_origin
                .is_token_page, set here) -- otherwise it serves the plain URL.
   OAUTH_FLOW   the OAuth return to this node: only with the single-use flow
@@ -36,7 +37,7 @@ Policies (the verifier for each is `allows()` below):
 Callers: comcon_sync.js -> status,
 workflow-push/pull, pending-command, command-ack, command-claim, sync-ready;
 comcon_panel.js ->
-status, open-dashboard, pair, pair/state, pair/new-code, unpair, llm-hosts, auth/login|register|logout, reconnect,
+status, pair, pair/state, link, unpair, auth/login|register|logout, reconnect,
 oauth/{p}/start; the backend relay -> the 7 TUNNEL commands (backend/core/
 node_tunnel_commands.py); the dashboard (cross-origin, own tok) -> image,
 oauth/callback.
@@ -83,27 +84,27 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/comcon/job-preview", Policy.TUNNEL, "_handle_job_preview"),
     # --- the ComfyUI page (comcon_sync.js / comcon_panel.js) ---
     Route("GET", "/comcon/status", Policy.PAGE, "_handle_status"),
-    Route("POST", "/comcon/workflow-push", Policy.PAGE, "_handle_workflow_push"),
-    Route("GET", "/comcon/workflow-pull", Policy.PAGE, "_handle_workflow_pull"),
-    Route("GET", "/comcon/pending-command", Policy.PAGE, "_handle_pending_command"),
-    Route("POST", "/comcon/command-ack", Policy.PAGE, "_handle_command_ack"),
-    Route("POST", "/comcon/command-claim", Policy.PAGE, "_handle_command_claim"),
-    Route("GET", "/comcon/sync-ready", Policy.PAGE, "_handle_sync_ready"),
-    Route("POST", "/comcon/auth/login", Policy.PAGE, "_handle_auth_login"),
-    Route("POST", "/comcon/auth/register", Policy.PAGE, "_handle_auth_register"),
+    # the ComfyUI tab's own extension (web/comcon_sync.js): page checks only, no session -- it must keep working
+    # with no user step (the dashboard editor reaches the tab through these), exactly as in 2.3.88
+    Route("POST", "/comcon/workflow-push", Policy.PAIR, "_handle_workflow_push"),
+    Route("GET", "/comcon/workflow-pull", Policy.PAIR, "_handle_workflow_pull"),
+    Route("GET", "/comcon/pending-command", Policy.PAIR, "_handle_pending_command"),
+    Route("POST", "/comcon/command-ack", Policy.PAIR, "_handle_command_ack"),
+    Route("POST", "/comcon/command-claim", Policy.PAIR, "_handle_command_claim"),
+    Route("GET", "/comcon/sync-ready", Policy.PAIR, "_handle_sync_ready"),
+    Route("POST", "/comcon/auth/login", Policy.PAIR, "_handle_auth_login"),
+    Route("POST", "/comcon/auth/register", Policy.PAIR, "_handle_auth_register"),
     Route("POST", "/comcon/auth/logout", Policy.PAGE, "_handle_auth_logout"),
     Route("POST", "/comcon/reconnect", Policy.PAGE, "_handle_reconnect"),
-    Route("GET", "/comcon/oauth/{provider}/start", Policy.PAGE, "_handle_oauth_start"),
+    Route("GET", "/comcon/oauth/{provider}/start", Policy.PAIR, "_handle_oauth_start"),
     Route("GET", "/comcon/telemetry-preview", Policy.PAGE, "_handle_telemetry_preview"),
-    Route("GET", "/comcon/open-dashboard", Policy.TOKEN_PAGE, "_handle_open_dashboard"),
-    # --- pairing (node 2.3.89, core/pairing.py): the only routes an UNPAIRED page may use ---
+    # 2.3.90: no open-dashboard route -- the panel's Open dashboard is a plain comcon.run link (no token handoff)
+    # --- pairing (core/pairing.py): the only routes an UNPAIRED page may use (2.3.90: plus the sign-in above,
+    # which links only on the server's yes, and the Link click) ---
     Route("POST", "/comcon/pair", Policy.PAIR, "_handle_pair"),
     Route("GET", "/comcon/pair/state", Policy.PAIR, "_handle_pair_state"),
-    Route("POST", "/comcon/pair/new-code", Policy.PAGE, "_handle_pair_new_code"),
-    Route("POST", "/comcon/unpair", Policy.PAGE, "_handle_unpair"),
-    # the owner's model-server list on THIS worker (connection/llm_door.py)
-    Route("GET", "/comcon/llm-hosts", Policy.PAGE, "_handle_llm_hosts_get"),
-    Route("POST", "/comcon/llm-hosts", Policy.PAGE, "_handle_llm_hosts_set"),
+    Route("POST", "/comcon/link", Policy.PAIR, "_handle_link"),
+    Route("POST", "/comcon/unpair", Policy.PAIR, "_handle_unpair"),   # 2.3.90: also drops an unclicked link
     # --- the OAuth popup returning from comcon.run ---
     # The flow nonce is IN the path (inside the return_to the backend echoes;
     # HMAC-signed only when a worker_token exists) AND in this browser's

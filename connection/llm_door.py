@@ -238,32 +238,6 @@ def _dialable(host: str) -> bool:
     return bool(addrs) and not any(_never_dial(a) for a in addrs)
 
 
-def clean_allowed_hosts(rows) -> "tuple[list, list]":
-    """(the plain hosts, in order and without repeats; the rows refused). The owner's list as the panel saves it."""
-    good: list = []
-    bad: list = []
-    for row in rows if isinstance(rows, list) else []:
-        text = row.strip() if isinstance(row, str) else ""
-        host = plain_llm_host(text)
-        if host is None or (_is_ip(host) and _never_dial(host)):
-            bad.append(text if isinstance(row, str) else repr(row))
-        elif host not in good:
-            good.append(host)
-    return good, bad
-
-
-def _is_ip(host: str) -> bool:
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        return False
-
-
-def allowed_hosts_list(cfg: dict) -> list:
-    return clean_allowed_hosts(cfg.get("llm_allowed_hosts"))[0]
-
-
 def llm_host_allowed(host: str, cfg: dict) -> bool:
     """This computer, or a host the owner added in this machine's own config
     (``llm_allowed_hosts``, or the host of ``LOCAL_LLM_BASE_URL``)."""
