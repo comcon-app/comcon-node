@@ -35,6 +35,9 @@ def is_request_allowed(method: str, path: str) -> bool:
     from ..core.route_policy import route_for_path
     if not isinstance(path, str) or not is_path_allowed(path):
         return False
+    # 2.3.91: no control character anywhere (a CR / LF in the query of the /view row, which takes any query).
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
+        return False
     method = str(method or "").upper()
     if path.startswith("/comcon/"):
         route = route_for_path(path.split("?", 1)[0])

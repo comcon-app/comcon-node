@@ -29,10 +29,8 @@ Policies (the verifier for each is `allows()` below):
                .is_token_page, set here) -- otherwise it serves the plain URL.
   OAUTH_FLOW   the OAuth return to this node: only with the single-use flow
                cookie that oauth/start set in this browser (login-CSRF guard).
-  SIGNED       from this machine only (loopback or one of its own addresses), and
-               the request carries its own per-request HMAC token, verified by
-               the handler (tier-1 image serve, point-to-point media staging).
-  PUBLIC       harmless, no PII, no side effect (CORS preflights only).
+  (2.3.91: SIGNED and PUBLIC are gone with their only routes (the signed image read and media upload), whose
+  tokens nothing minted.)
 
 Callers: comcon_sync.js -> status,
 workflow-push/pull, pending-command, command-ack, command-claim, sync-ready;
@@ -60,8 +58,6 @@ class Policy(str, Enum):
     PAGE = "PAGE"
     TOKEN_PAGE = "TOKEN_PAGE"
     OAUTH_FLOW = "OAUTH_FLOW"
-    SIGNED = "SIGNED"
-    PUBLIC = "PUBLIC"
     PAIR = "PAIR"
 
 
@@ -110,14 +106,8 @@ ROUTES: tuple[Route, ...] = (
     # HMAC-signed only when a worker_token exists) AND in this browser's
     # cookie; both must match, and the cookie is cleared with the answer.
     Route("GET", "/comcon/f/{flow}/oauth/callback", Policy.OAUTH_FLOW, "_handle_oauth_callback"),
-    # The workflow / projects / run / upload-image routes do not exist: nothing
+    # The workflow / projects / run / upload-image / image / upload-media routes do not exist: nothing
     # calls them.
-    # --- own per-request HMAC token (verified by the handler) ---
-    Route("GET", "/comcon/image", Policy.SIGNED, "_handle_comcon_image"),
-    Route("POST", "/comcon/upload-media", Policy.SIGNED, "_handle_upload_media"),
-    # --- harmless ---
-    Route("OPTIONS", "/comcon/image", Policy.PUBLIC, "_handle_comcon_image_options"),
-    Route("OPTIONS", "/comcon/upload-media", Policy.PUBLIC, "_handle_upload_media_options"),
 )
 
 
@@ -189,12 +179,6 @@ def check(policy: Policy, request: Any) -> Optional[str]:
     so such a caller learns nothing else) or FORBIDDEN. Never raises."""
     from . import local_origin, open_tab, pairing
     try:
-        if policy is Policy.PUBLIC:
-            return None
-        if policy is Policy.SIGNED:
-            # This machine only (loopback or one of its own addresses); the
-            # handler then verifies its own per-request HMAC token.
-            return None if local_origin.is_local_addr(getattr(request, "remote", None) or "") else FORBIDDEN
         if policy is Policy.TUNNEL:
             return None if open_tab.is_tunnel_origin(request.headers) else FORBIDDEN
         if policy in (Policy.PAGE, Policy.TOKEN_PAGE) and not pairing.has_session(request):

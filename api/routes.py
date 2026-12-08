@@ -9,7 +9,7 @@ decided by core/route_policy.py.
 
 Map of this file:
   module level      HTTP helpers, worker registration after sign-in, the worker
-                    JWT mint, the signed image / upload token checks, path safety
+                    JWT mint
   register_routes() every handler is a closure registered from the policy table:
     workflow sync       workflow-push, workflow-pull
     relayed commands    open-comfy-tab, tab-status, load/clear-workflow,
@@ -18,24 +18,18 @@ Map of this file:
     panel               status, auth login/register/logout, oauth start/callback,
                         sync-ready, reconnect, telemetry-preview,
                         pair, pair/state, link, unpair
-    signed media        upload-media, image (+ their OPTIONS)
     ComfyUI itself      left as ComfyUI sets it (2.3.89: no origin-check or CSP patch)
 """
 
 import asyncio
-import base64
-import hashlib
-import hmac
 import json
 import logging
 import os
-import re
 import socket
 import time
 import urllib.request
 import urllib.error
 from typing import Optional
-from urllib.parse import urlsplit
 
 # ---------------------------------------------------------------------------
 # Sync HTTP helpers — called via run_in_executor from async handlers so
@@ -637,195 +631,6 @@ def _clear_stale_persisted_credentials() -> None:
         diag.warning("[Comcon] Path 3 stale-credential clear failed (non-fatal): %s", exc)
 
 
-# ---------------------------------------------------------------------------
-# Local image serving - offline HMAC verify,
-# path-safety, and ACAO derivation for GET /comcon/image.
-#
-# REPLICA. The canonical copy lives in backend/core/models.py
-# (compute_local_image_sig / verify_local_image_token / resolve_safe_image_path /
-# derive_allowed_origin). The node cannot import the backend, so these are kept
-# byte-equivalent in behavior. The orchestrator MINTS the token with worker_token;
-# the node VERIFIES it offline with its own in-memory worker_token - no DB, no network.
-# The scope binds the exact file, so a token for image A cannot read image B; exp
-# bounds replay. tests/test_local_image_token.py pins this shared contract.
-#
-# worker_id rides in the request query (it is part of the signed scope, so it cannot
-# be forged: changing it breaks the signature). The node does not persist its backend
-# worker_id, so it reconstructs the scope from the supplied value.
-# ---------------------------------------------------------------------------
-
-_IMAGE_CONTENT_TYPES = {
-    ".png": "image/png",
-    ".webp": "image/webp",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".mp4": "video/mp4",
-    ".webm": "video/webm",
-}
-_DEFAULT_ALLOWED_ORIGIN = "https://comcon.run"
-
-
-def _local_image_token_scope(worker_id, type_, subfolder, filename, exp):
-    return f"{worker_id}|{type_}|{subfolder}|{filename}|{exp}"
-
-
-def _compute_local_image_sig(worker_token, worker_id, type_, subfolder, filename, exp):
-    msg = _local_image_token_scope(worker_id, type_, subfolder, filename, exp)
-    raw = hmac.new(
-        worker_token.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256
-    ).digest()
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def _verify_local_image_token(tok, worker_token, worker_id, type_, subfolder, filename, now=None):
-    """Constant-time verify of ``{exp}.{sig}`` against the recomputed scope sig + expiry."""
-    if now is None:
-        now = int(time.time())
-    if not worker_token or not isinstance(tok, str) or "." not in tok:
-        return False
-    exp_str, _, sig = tok.partition(".")
-    try:
-        exp = int(exp_str)
-    except ValueError:
-        return False
-    if exp <= now:
-        return False
-    expected = _compute_local_image_sig(
-        worker_token, worker_id, type_, subfolder, filename, exp
-    )
-    return hmac.compare_digest(expected, sig)
-
-
-# ---------------------------------------------------------------------------
-# Offline verify of the LOCAL UPLOAD TOKEN the backend mints in
-# backend/core/media_staging.py (mint_local_upload_token). Byte-equivalent to the
-# backend compute_local_upload_sig / verify_local_upload_token so the node can
-# authorize a point-to-point media upload with NO DB and NO network call.
-#
-# The signed scope binds (worker_id, user_id, content_type, exp). content_type is
-# a SECURITY BOUNDARY inside the message, not a side field: a token minted for
-# image/png cannot be replayed to stage a video/mp4, and vice versa. Keyed on the
-# in-memory worker_token, exactly like the image-serve token above.
-# ---------------------------------------------------------------------------
-
-def _local_upload_token_scope(worker_id, user_id, content_type, exp):
-    return f"{worker_id}|{user_id}|{content_type}|{exp}"
-
-
-def _compute_local_upload_sig(worker_token, worker_id, user_id, content_type, exp):
-    msg = _local_upload_token_scope(worker_id, user_id, content_type, exp)
-    raw = hmac.new(
-        worker_token.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256
-    ).digest()
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def _verify_local_upload_token(tok, worker_token, worker_id, user_id, content_type, now=None):
-    """Constant-time verify of ``{exp}.{sig}`` for a scoped upload token. Fail-closed."""
-    if now is None:
-        now = int(time.time())
-    if not worker_token or not isinstance(tok, str) or "." not in tok:
-        return False
-    exp_str, _, sig = tok.partition(".")
-    try:
-        exp = int(exp_str)
-    except ValueError:
-        return False
-    if exp <= now:
-        return False
-    expected = _compute_local_upload_sig(
-        worker_token, worker_id, user_id, content_type, exp
-    )
-    return hmac.compare_digest(expected, sig)
-
-
-# content_type -> canonical extension for staged uploads.
-# The destination extension is derived from the VERIFIED token content_type, never
-# from the client filename, so a caller cannot smuggle a .mp4 under an image token.
-_UPLOAD_ALLOWED_CONTENT_TYPES = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-    "video/mp4": ".mp4",
-    "video/webm": ".webm",
-}
-
-# Per-content-type byte cap. Images keep the legacy 50 MB; staged video gets a
-# larger but still bounded cap (point-to-point, never through Comcon).
-_UPLOAD_MAX_BYTES = {
-    "image/png": 50 * 1024 * 1024,
-    "image/jpeg": 50 * 1024 * 1024,
-    "image/webp": 50 * 1024 * 1024,
-    "image/gif": 50 * 1024 * 1024,
-    "video/mp4": 200 * 1024 * 1024,
-    "video/webm": 200 * 1024 * 1024,
-}
-
-
-def _check_media_magic(data, content_type):
-    """Best-effort magic-byte check that the leading bytes match content_type.
-
-    Defense in depth on top of the token's content_type binding. Returns True when
-    the bytes are consistent with the claimed type, False on a definite mismatch.
-    """
-    if not data:
-        return False
-    if content_type == "image/png":
-        return data[:4] == b"\x89PNG"
-    if content_type == "image/jpeg":
-        return data[:3] == b"\xff\xd8\xff"
-    if content_type == "image/gif":
-        return data[:4] == b"GIF8"
-    if content_type == "image/webp":
-        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
-    if content_type == "video/mp4":
-        return data[4:8] == b"ftyp"
-    if content_type == "video/webm":
-        return data[:4] == b"\x1a\x45\xdf\xa3"
-    return False
-
-
-def _resolve_safe_image_path(base_dir, subfolder, filename):
-    """Resolve base_dir/subfolder/filename, refusing any path that escapes base_dir."""
-    fn = filename or ""
-    if not fn or "/" in fn or "\\" in fn or ".." in fn:
-        return None
-    name = os.path.basename(fn)
-    if not name or name in (".", ".."):
-        return None
-    raw_sub = (subfolder or "").replace("\\", "/").strip()
-    if raw_sub.startswith("/"):
-        return None
-    segments = [s for s in raw_sub.split("/") if s != ""]
-    for seg in segments:
-        if seg in (".", "..") or os.path.basename(seg) != seg:
-            return None
-    base_real = os.path.realpath(base_dir)
-    candidate = os.path.realpath(os.path.join(base_real, *segments, name))
-    try:
-        if os.path.commonpath([candidate, base_real]) != base_real:
-            return None
-    except ValueError:
-        return None
-    return candidate
-
-
-def _derive_allowed_origin(server_url, default=_DEFAULT_ALLOWED_ORIGIN):
-    """scheme://host[:port] of the dashboard, derived from server_url. NEVER hardcoded.
-
-    Mirrors the CSP frame-ancestors hook: ws(s) -> http(s), strip path.
-    """
-    raw = (server_url or "").strip()
-    if not raw:
-        return default
-    raw = raw.replace("wss://", "https://").replace("ws://", "http://")
-    parts = urlsplit(raw)
-    if parts.scheme and parts.netloc:
-        return f"{parts.scheme}://{parts.netloc}"
-    return default
-
-
 def register_routes():
     """Register all /comcon/* routes on ComfyUI's aiohttp app. Returns True on success."""
     try:
@@ -1377,112 +1182,6 @@ def register_routes():
             resp["latest_version"] = state.latest_version
         return _aio_web.json_response(resp)
 
-    async def _handle_upload_media(request):
-        """POST /comcon/upload-media -- token-authed point-to-point media staging.
-
-        Auth: offline HMAC verify of the backend-minted local upload token
-        (_verify_local_upload_token) against the in-memory worker_token. NO DB, NO
-        network. The token binds (worker_id, user_id, content_type, exp); content_type
-        is a security boundary, so an image token cannot stage video.
-
-        Write target: ComfyUI input dir ONLY, via basename sanitization plus the
-        realpath-commonpath containment in _resolve_safe_image_path. The destination
-        extension is derived from the VERIFIED content_type, never from the client
-        filename, so the caller cannot smuggle a disallowed type. No body-supplied
-        path is honored.
-        """
-        cfg = load_config()
-        server_url = cfg.get("server_url", "").strip()
-        worker_token = cfg.get("worker_token", "").strip()
-
-        def _cors(resp):
-            resp.headers["Access-Control-Allow-Origin"] = _derive_allowed_origin(server_url)
-            resp.headers["Access-Control-Allow-Private-Network"] = "true"
-            resp.headers["Vary"] = "Origin"
-            return resp
-
-        q = request.rel_url.query
-        tok = q.get("tok", "")
-        worker_id = q.get("worker_id", "")
-        user_id = q.get("user_id", "")
-        content_type = q.get("content_type", "")
-
-        canonical_ext = _UPLOAD_ALLOWED_CONTENT_TYPES.get(content_type)
-        if canonical_ext is None:
-            diag.warning("[Comcon] upload-media rejected content_type=%r", content_type)
-            return _cors(_aio_web.json_response(
-                {"error": f"content_type '{content_type}' not allowed"}, status=415))
-
-        if not _verify_local_upload_token(tok, worker_token, worker_id, user_id, content_type):
-            diag.warning("[Comcon] upload-media 403 (bad/expired/scope tok) from %s", request.get("comcon_peer"))
-            return _cors(_aio_web.Response(status=403, text="Forbidden: invalid upload token"))
-
-        try:
-            from folder_paths import get_input_directory
-            input_dir = get_input_directory()
-        except ImportError:
-            input_dir = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
-                "input",
-            )
-        os.makedirs(input_dir, exist_ok=True)
-
-        try:
-            reader = await request.multipart()
-            field = await reader.next()
-            if field is None or field.name != "media":
-                return _cors(_aio_web.json_response({"error": "Expected 'media' field"}, status=400))
-
-            raw_name = os.path.basename(field.filename or "upload")
-            stem = re.sub(r"[^\w.\-]", "_", os.path.splitext(raw_name)[0]) or "upload"
-            filename = stem + canonical_ext
-
-            dest = _resolve_safe_image_path(input_dir, "", filename)
-            if dest is None:
-                return _cors(_aio_web.json_response({"error": "Unsafe filename"}, status=400))
-
-            max_bytes = _UPLOAD_MAX_BYTES.get(content_type, 50 * 1024 * 1024)
-            written = 0
-            first_chunk = True
-            with open(dest, "wb") as fh:
-                while True:
-                    chunk = await field.read_chunk(65536)
-                    if not chunk:
-                        break
-                    if first_chunk:
-                        first_chunk = False
-                        if not _check_media_magic(chunk, content_type):
-                            fh.close()
-                            os.remove(dest)
-                            diag.warning("[Comcon] upload-media magic mismatch for %s", content_type)
-                            return _cors(_aio_web.json_response(
-                                {"error": "File content does not match the authorized type"},
-                                status=415))
-                    written += len(chunk)
-                    if written > max_bytes:
-                        fh.close()
-                        os.remove(dest)
-                        return _cors(_aio_web.json_response({"error": "File too large"}, status=413))
-                    fh.write(chunk)
-
-            diag.info("[Comcon] Staged media: %s (%d bytes, %s)", filename, written, content_type)
-            return _cors(_aio_web.json_response({"filename": filename, "bytes": written}))
-        except Exception as exc:
-            diag.error("[Comcon] upload-media error: %s", exc)
-            return _cors(_aio_web.json_response({"error": str(exc)}, status=500))
-
-    async def _handle_upload_media_options(request):
-        """OPTIONS /comcon/upload-media -- CORS/PNA preflight advertising POST."""
-        cfg = load_config()
-        server_url = cfg.get("server_url", "").strip()
-        resp = _aio_web.Response(status=200)
-        resp.headers["Access-Control-Allow-Origin"] = _derive_allowed_origin(server_url)
-        resp.headers["Access-Control-Allow-Private-Network"] = "true"
-        resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
-        resp.headers["Vary"] = "Origin"
-        return resp
-
     def _linked_answer(outcome: Optional[str], body: dict, needs_code: bool = False, relink: bool = False):
         """The JSON answer of a sign-in: the link cookie only on the server's yes."""
         from ..core import pairing
@@ -1878,90 +1577,6 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
         payload = telemetry.build_payload()
         return _aio_web.json_response(payload)
 
-    def _apply_image_cors(response, server_url, is_options=False):
-        """Set the CORS + Private-Network headers the dashboard fetch needs.
-
-        ACAO is DERIVED from server_url (never hardcoded). PNA is future-proofing for
-        Chrome's Private Network Access enforcement (loopback fetched from a public origin).
-        """
-        origin = _derive_allowed_origin(server_url)
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Private-Network"] = "true"
-        response.headers["Vary"] = "Origin"
-        response.headers["Cache-Control"] = "private, max-age=3600"
-        if is_options:
-            response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
-        return response
-
-    async def _handle_comcon_image(request):
-        """GET /comcon/image - serve a worker output by HMAC-scoped `tok`.
-
-        Policy SIGNED (core/route_policy.py): this machine only, with a valid token.
-
-        Params: filename, subfolder, type (output|temp), tok, worker_id.
-        Auth: offline HMAC verify against the in-memory worker_token (no DB, no network).
-        Safety: path-safe read strictly inside the resolved output/temp dir.
-        """
-        import folder_paths  # ComfyUI-provided; resolves output/temp dirs cross-platform
-
-        cfg = load_config()
-        server_url = cfg.get("server_url", "").strip()
-        worker_token = cfg.get("worker_token", "").strip()
-
-        q = request.rel_url.query
-        filename = q.get("filename", "")
-        subfolder = q.get("subfolder", "")
-        type_ = q.get("type", "output")
-        tok = q.get("tok", "")
-        worker_id = q.get("worker_id", "")
-
-        if type_ not in ("output", "temp"):
-            resp = _aio_web.Response(status=400)
-            return _apply_image_cors(resp, server_url)
-
-        # Offline HMAC verify: fail -> 403, no body.
-        if not _verify_local_image_token(
-            tok, worker_token, worker_id, type_, subfolder, filename
-        ):
-            diag.warning("[Comcon] /comcon/image 403 (bad/expired tok) from %s", request.get("comcon_peer"))
-            resp = _aio_web.Response(status=403)
-            return _apply_image_cors(resp, server_url)
-
-        # Resolve base dir and path-safe candidate.
-        if type_ == "output":
-            base_dir = folder_paths.get_output_directory()
-        else:
-            base_dir = folder_paths.get_temp_directory()
-        path = _resolve_safe_image_path(base_dir, subfolder, filename)
-        if path is None:
-            diag.warning("[Comcon] /comcon/image 403 (traversal) from %s", request.get("comcon_peer"))
-            resp = _aio_web.Response(status=403)
-            return _apply_image_cors(resp, server_url)
-
-        if not os.path.isfile(path):
-            resp = _aio_web.Response(status=404)
-            return _apply_image_cors(resp, server_url)
-
-        try:
-            with open(path, "rb") as fh:
-                body = fh.read()
-        except OSError as exc:
-            diag.warning("[Comcon] /comcon/image read failed for %s: %s", path, exc)
-            resp = _aio_web.Response(status=404)
-            return _apply_image_cors(resp, server_url)
-
-        ext = os.path.splitext(path)[1].lower()
-        content_type = _IMAGE_CONTENT_TYPES.get(ext, "application/octet-stream")
-        resp = _aio_web.Response(body=body, content_type=content_type)
-        return _apply_image_cors(resp, server_url)
-
-    async def _handle_comcon_image_options(request):
-        """OPTIONS /comcon/image - CORS/PNA preflight."""
-        cfg = load_config()
-        server_url = cfg.get("server_url", "").strip()
-        resp = _aio_web.Response(status=200)
-        return _apply_image_cors(resp, server_url, is_options=True)
-
     # Register EVERY /comcon/* route from the ONE policy table, each wrapped
     # by the ONE enforcement point. No other registration of a /comcon path
     # may exist (tests/test_route_policy.py).
@@ -1990,28 +1605,6 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
 
     # 2.3.89 (Comfy registry review): ComfyUI's own origin check and Content-Security-Policy are left exactly as
     # ComfyUI sets them -- nothing frames ComfyUI any more, and every /comcon/ route runs its own policy.
-    try:
-        # Tier-1: CORS/PNA headers on every /comcon/image answer (the GET handler sets them too; this hook covers
-        # any answer ComfyUI's own middleware makes for that path).
-        async def _patch_image_cors(request, response):
-            if request.path != "/comcon/image":
-                return
-            _cfg = load_config()
-            _server = _cfg.get("server_url", "").strip()
-            _origin = _derive_allowed_origin(_server)
-            response.headers["Access-Control-Allow-Origin"] = _origin
-            response.headers["Access-Control-Allow-Private-Network"] = "true"
-            response.headers["Vary"] = "Origin"
-            response.headers.setdefault("Cache-Control", "private, max-age=3600")
-            if request.method == "OPTIONS":
-                response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
-
-        if hasattr(_PromptServer.instance.app, 'on_response_prepare'):
-            _PromptServer.instance.app.on_response_prepare.append(_patch_image_cors)
-    except Exception as exc:
-        diag.warning("[Comcon] Could not add the /comcon/image CORS hook (ComfyUI version incompatibility?). "
-                     "Job execution is unaffected. Error: %s", exc)
-
     diag.debug("[Comcon] All /comcon/* routes registered successfully")
 
     # No background JWT refresh machinery: the worker JWT is minted on demand

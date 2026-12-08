@@ -82,7 +82,7 @@ __all__ = [
 # Version + logger
 # ---------------------------------------------------------------------------
 
-COMCON_VERSION = "2.3.90"
+COMCON_VERSION = "2.3.91"
 
 diag = logging.getLogger("comcon_node")
 
@@ -305,12 +305,17 @@ worker_hostname: str = ""
 # the old prefixes (/, /?, extensions/, ws, comfyui/, upload/, the rest of api/) were allowed and never sent.
 # TUNNEL_EXACT is the ONE list (methods + path); _TUNNEL_PATH_CORE is its path half, the literal the backend master
 # mirrors byte for byte (a repo check compares them), pinned equal to the list by tests/test_security_2389_tunnel.py.
+# Every row ends with \Z, never $: $ also matches before a trailing newline (2.3.91).
 TUNNEL_EXACT = (
-    (("GET", "HEAD"), r'view(\?|$)'),
-    (("POST",), r'api/upload/image$'),
-    (("GET",), r'api/history\?max_items=\d{1,3}$'),
+    (("GET", "HEAD"), r'view(\?|\Z)'),
+    (("POST",), r'api/upload/image\Z'),
+    (("GET",), r'api/history\?max_items=\d{1,3}\Z'),
+    # 2.3.91: comcon.run asks whether a job this worker claimed is in ComfyUI's queue before it hands the job out
+    # again (refused in 2.3.89 and 2.3.90, so a claimed job that never started was never handed out again). GET of
+    # the bare path only (a POST to it clears or deletes the queue).
+    (("GET",), r'api/queue\Z'),
 )
-_TUNNEL_PATH_CORE = r'view(\?|$)|api/upload/image$|api/history\?max_items=\d{1,3}$'
+_TUNNEL_PATH_CORE = r'view(\?|\Z)|api/upload/image\Z|api/history\?max_items=\d{1,3}\Z|api/queue\Z'
 
 # The node's OWN /comcon/* routes that the backend relays over the control
 # WebSocket (tunnel_http). This tuple is the node-side MIRROR of the backend

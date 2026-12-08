@@ -3,6 +3,15 @@ All notable changes to comcon-node. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [2.3.91] - 2026-12-06
+### Fixed
+- A job this worker took but never started is handed out again: comcon.run may read ComfyUI's queue (`GET /api/queue`, nothing else on that path) through the tunnel to check that the job is not still running or waiting before it does. 2.3.89 and 2.3.90 refused that read, so such a job stayed stuck.
+- Signing in with Google or GitHub: the panel moves on as soon as the sign-in is done, even when the sign-in window stays open or is hidden behind ComfyUI, and closes that window. Before, it showed "Connecting…" until the window closed, for up to 2 minutes.
+### Removed
+- The `/comcon/image` route (serve an output file to the dashboard) and the `/comcon/upload-media` route (save an attached file into ComfyUI's input folder). The dashboard has not used either for a while, so they were reachable routes that served no one.
+### Security
+- The tunnel's list of ComfyUI requests matches each path exactly to its end: a request with a line break or another control character in it is refused.
+
 ## [2.3.90] - 2026-12-04
 ### Changed
 - Signing in is the pairing: sign in in the Comcon panel (email, Google or GitHub), click **Link and open dashboard**, and the panel works in this browser until **Sign out**. The node links the browser only after the Comcon server confirms that your account owns this worker; another account is refused. No pairing code at start; it is asked for only when a never-linked ComfyUI is opened from another computer.

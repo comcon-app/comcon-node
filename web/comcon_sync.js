@@ -69,7 +69,7 @@ const PNG_QUALITY           = 0.7;
 // This file's own version, sent on every pull so the
 // node (and the editor) can tell which comcon_sync.js the tab runs. Pinned
 // equal to core/state.py COMCON_VERSION by tests/test_web_version_pin.py.
-const COMCON_WEB_VERSION = "2.3.90";
+const COMCON_WEB_VERSION = "2.3.91";
 let _embedModeActive = false;
 // In embedded mode, suppress all workflow pushes until we receive the first
 // LOAD_WORKFLOW command. Without this, ComfyUI's auto-loaded startup workflow

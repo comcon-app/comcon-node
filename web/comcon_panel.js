@@ -25,6 +25,7 @@
 import { app } from "../../scripts/app.js";
 import { comconLog } from "./comcon_log.js";
 import { DEFAULT_DASHBOARD_ORIGIN } from "./dashboard_origin.js";
+import { signInStep, waitForSignIn } from "./pair_state.js";
 
 // ---------------------------------------------------------------------------
 // Comcon C-mark logo — official favicon path, steel-blue gradient fill
@@ -844,8 +845,9 @@ async function showForCurrentState() {
 async function _unpairedState() {
     try {
         const ps = await fetch("/comcon/pair/state").then(r => r.json());
-        if (ps.code) return STATE_PAIR;          // step 2.5: the code before the Link click
-        if (ps.link) { _relink = ps.relink === true; return STATE_LINK; }
+        const step = signInStep(ps);             // the one reading of this browser's sign-in step (pair_state.js)
+        if (step === "pair") return STATE_PAIR;  // step 2.5: the code before the Link click
+        if (step === "link") { _relink = ps.relink === true; return STATE_LINK; }
         if (ps.linked) return STATE_LINKED;      // linked worker, this browser has no session: no Sign out here
     } catch (_) { /* the sign-in */ }
     return STATE_WELCOME;
@@ -961,44 +963,30 @@ function buildAuthForm(defaultTab = "login", initialError = "") {
             if (!popup) throw new Error("popup_blocked");
             btn.innerHTML = `<span style="opacity:0.7">Connecting with ${provider === "google" ? "Google" : "GitHub"}…</span>`;
 
-            // Poll popup.closed every 500ms rather than listening for postMessage
-            // (a targetOrigin mismatch silently drops the message when the opener
-            // is http://127.0.0.1:8188 and the target is https://comcon.run).
-            let pollCount = 0;
-            const maxPolls = 240; // 2 minutes at 500ms
-            const pollId = setInterval(async () => {
-                pollCount++;
-                if (!popup.closed && pollCount < maxPolls) return;
-                clearInterval(pollId);
-
-                if (pollCount >= maxPolls && !popup.closed) {
-                    // Timed out — close popup and restore button
-                    try { popup.close(); } catch (_) {}
-                    btn.disabled = false;
-                    btn.style.opacity = "";
-                    btn.innerHTML = origHTML;
-                    errorEl.textContent = "OAuth timed out. Please try again.";
-                    return;
-                }
-
-                // Popup closed — a confirmed sign-in left the Link step (or the node asked for the code)
-                try {
-                    const next = await _unpairedState();
-                    if (next !== STATE_WELCOME) {
-                        renderOverlayState(next);
-                    } else {
-                        btn.disabled = false;
-                        btn.style.opacity = "";
-                        btn.innerHTML = origHTML;
-                        errorEl.textContent = "Sign-in failed. Please try again.";
-                    }
-                } catch (_) {
-                    btn.disabled = false;
-                    btn.style.opacity = "";
-                    btn.innerHTML = origHTML;
-                    errorEl.textContent = "Sign-in failed. Please try again.";
-                }
-            }, 500);
+            // 2.3.91: read the node's sign-in state while the popup is open (pair_state.js), so the panel moves on
+            // the moment the sign-in lands even if the popup stays open or hidden; the popup closing with nothing
+            // landed is the "gave up" signal. Not postMessage: a targetOrigin mismatch silently drops it when the
+            // opener is http://127.0.0.1:8188 and the target is https://comcon.run.
+            const { outcome } = await waitForSignIn({
+                popup,
+                readState: async () => {
+                    const r = await fetch("/comcon/pair/state", { cache: "no-store" });
+                    if (!r.ok) throw new Error(`pair/state ${r.status}`);
+                    return r.json();
+                },
+                stillWaiting: () => btn.isConnected,
+            });
+            if (outcome === "gone") return;                 // the panel already left this form
+            if (outcome === "signed_in") {
+                renderOverlayState(await _unpairedState());
+                return;
+            }
+            btn.disabled = false;
+            btn.style.opacity = "";
+            btn.innerHTML = origHTML;
+            errorEl.textContent = outcome === "timeout"
+                ? "Sign-in timed out. Please try again."
+                : "Sign-in failed. Please try again.";
         } catch (e) {
             comconLog.error("SIGN_IN_FAILED", e);
             const msg = e.message === "popup_blocked"
