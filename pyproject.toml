@@ -1,6 +1,6 @@
 [project]
 name = "comcon-node"
-version = "2.3.91"
+version = "2.3.92"
 description = "Run and watch your ComfyUI from the Comcon web dashboard and your phone."
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]

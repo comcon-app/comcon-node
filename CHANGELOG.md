@@ -1,7 +1,9 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.3.92] - 2026-12-10
+### Fixed
+- A model file you add to ComfyUI (a LoRA, checkpoint, VAE or ControlNet) shows up on comcon.run within about a minute. Before, the worker sent its model list again only every 12 minutes or so, so a new file could stay invisible for up to 15 minutes.
 
 ## [2.3.91] - 2026-12-06
 ### Fixed

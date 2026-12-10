@@ -127,6 +127,30 @@ _REGISTRY_SYNC_JITTER_S = 120      # +-2 minutes of jitter
 _REGISTRY_FORCE_PUSH_INTERVAL_S = 21600
 # Capped exponential backoff sequence on consecutive failures (seconds).
 _REGISTRY_BACKOFF = [30, 60, 120, 240, 480]
+# A model file added or removed (a new LoRA, a checkpoint) is synced within about a minute
+# instead of at the next 12-minute turn: every _MODEL_FILES_CHECK_S the loop compares the file
+# lists of the folders comcon.run reads, and syncs at once when they changed.
+_MODEL_FILES_CHECK_S = 60.0
+_MODEL_FOLDERS = ("checkpoints", "loras", "vae", "controlnet")
+
+
+def _model_files_fingerprint():
+    """A digest of the model file names ComfyUI lists in _MODEL_FOLDERS (its own cached,
+    mtime-checked folder_paths lists, so this is cheap), or None when they cannot be read."""
+    import hashlib
+    try:
+        import folder_paths  # ComfyUI's own module; absent outside ComfyUI
+    except ImportError:
+        return None
+    parts = []
+    for folder in _MODEL_FOLDERS:
+        try:
+            names = folder_paths.get_filename_list(folder)
+        except Exception as exc:
+            diag.debug("[Comcon] Model file list %s unreadable: %s", folder, exc)
+            continue
+        parts.append(folder + ":" + "\x00".join(sorted(str(n) for n in names)))
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
 def _registry_resync_loop(worker_token: str, server_url: str, generation=None,  # noqa: ARG001
@@ -147,6 +171,7 @@ def _registry_resync_loop(worker_token: str, server_url: str, generation=None,  
     """
     _last_force_at = 0.0
     _backoff_idx = 0
+    _files_seen = _model_files_fingerprint()
 
     def _alive() -> bool:
         if alive is not None:
@@ -162,17 +187,31 @@ def _registry_resync_loop(worker_token: str, server_url: str, generation=None,  
             -_REGISTRY_SYNC_JITTER_S, _REGISTRY_SYNC_JITTER_S,
         )
         _slept = 0.0
+        _since_check = 0.0
+        _files_changed = False
         while _slept < _interval and _alive():
             _chunk = min(5.0, _interval - _slept)
             time.sleep(_chunk)
             _slept += _chunk
+            _since_check += _chunk
+            if _since_check >= _MODEL_FILES_CHECK_S:
+                _since_check = 0.0
+                _now_files = _model_files_fingerprint()
+                if _now_files is not None and _now_files != _files_seen:
+                    diag.info("[Comcon] Model files changed; syncing the node registry now")
+                    _files_changed = True
+                    break
 
         if not _alive():
             break
 
         _now = time.time()
-        # Force-push if the heartbeat interval has elapsed.
-        _force = (_now - _last_force_at) >= _REGISTRY_FORCE_PUSH_INTERVAL_S
+        # Force-push if the heartbeat interval has elapsed. A model file change forces too:
+        # sync_object_info skips a non-forced sync within 5 min of the last one.
+        _heartbeat = (_now - _last_force_at) >= _REGISTRY_FORCE_PUSH_INTERVAL_S
+        _force = _files_changed or _heartbeat
+        # Read before the sync, so a file added while it runs is seen at the next check.
+        _files_now = _model_files_fingerprint()
 
         try:
             _hash, _ok = sync_object_info(worker_token, server_url, force=_force)
@@ -183,7 +222,8 @@ def _registry_resync_loop(worker_token: str, server_url: str, generation=None,  
 
         if _ok:
             _backoff_idx = 0
-            if _force:
+            _files_seen = _files_now
+            if _heartbeat:
                 _last_force_at = _now
             if notify:
                 ws_send({"type": "REGISTRY_SYNC_READY"})
