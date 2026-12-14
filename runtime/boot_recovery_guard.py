@@ -143,7 +143,9 @@ def main(argv=None):
     if recover:
         sys.stderr.write(_cm.render("BOOT_GUARD_RECOVER") + "\n")
         return RECOVER_EXIT
-    sys.stderr.write(_cm.render("BOOT_GUARD_NOOP", reason=reason) + "\n")
+    # ComfyUI simply staying off needs no line; a crash-loop halt needs the user.
+    if reason == "crash_loop_halted":
+        sys.stderr.write(_cm.render("BOOT_GUARD_HALTED") + "\n")
     return NOOP_EXIT
 
 

@@ -692,6 +692,12 @@ def register_routes():
         # used for this capture. Forwarded for backend logging only;
         # not part of any public response contract.
         capture_factor = data.get("capture_factor", 1) or 1
+        # Low-res snapshot telemetry: who captured, the
+        # factor asked, and why the high-res factors failed. Logged by the
+        # backend's EDITOR_SNAPSHOT_LOW_RES line only.
+        capture_reason = str(data.get("capture_reason", "") or "")[:32]
+        capture_factor_asked = data.get("capture_factor_asked", 0) or 0
+        capture_note = str(data.get("capture_note", "") or "")[:200]
 
         if workflow_json:
             # Lock write to current_workflow_cache (threading.Lock, not
@@ -713,6 +719,9 @@ def register_routes():
                 "workflow_id": workflow_id,  # see note above.
                 "freshness_hash": freshness_hash,  # additive persistent-cache freshness hash
                 "capture_factor": capture_factor,  # telemetry
+                "capture_reason": capture_reason,  # telemetry
+                "capture_factor_asked": capture_factor_asked,  # telemetry
+                "capture_note": capture_note,  # telemetry
             })
 
         return _aio_web.Response(text="ok")

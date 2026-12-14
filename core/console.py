@@ -52,7 +52,6 @@ LEGACY_LOGGERS = ("comcon",)
 LOG_FILE_NAME = "comcon-node.log"
 LOG_MAX_BYTES = 1_000_000
 LOG_BACKUPS = 3
-TELEMETRY_FALLBACK_S = 10.0
 
 diag = logging.getLogger(PKG_LOGGER)
 _console = logging.getLogger(CONSOLE_LOGGER)
@@ -320,82 +319,6 @@ def was_emitted(msg_id: str, once_key: Optional[str] = None) -> bool:
         return (msg_id, once_key) in _emitted_once
 
 
-# ---------------------------------------------------------------------------
-# Telemetry: ONE startup line (CONNECTED_TELEMETRY_*), then only changes.
-# The effective state master is core.config.telemetry_effectively_enabled().
-# ---------------------------------------------------------------------------
-_tele_reported: Optional[bool] = None
-_tele_timer: Optional[threading.Timer] = None
-# The ONE decision point. Reading the effective state, comparing it
-# with what was reported and writing the line all happen under this lock, so
-# the 10 s fallback and a TELEMETRY_CONFIG (or a panel toggle) racing each
-# other can never write a stale value over a fresher one or emit a line for a
-# transition that did not happen. (Separate from _lock: user() takes _lock.)
-_tele_lock = threading.Lock()
-
-
-def _effective_telemetry() -> bool:
-    from .config import telemetry_effectively_enabled
-    return bool(telemetry_effectively_enabled())
-
-
-def _tele_decide_locked(enabled: Optional[bool]) -> bool:
-    """Caller holds _tele_lock. Read -> compare -> record -> emit."""
-    global _tele_reported, _tele_timer
-    try:
-        eff = _effective_telemetry() if enabled is None else bool(enabled)
-    except Exception:
-        diag.exception("[Comcon] effective telemetry state unreadable")
-        return False
-    prev = _tele_reported
-    _tele_reported = eff
-    timer, _tele_timer = _tele_timer, None
-    if timer is not None:
-        timer.cancel()
-    if prev is None:
-        return user("CONNECTED_TELEMETRY_ON" if eff else "CONNECTED_TELEMETRY_OFF")
-    if prev != eff:
-        return user("TELEMETRY_NOW_ON" if eff else "TELEMETRY_NOW_OFF")
-    return False
-
-
-def telemetry_state_known(enabled: Optional[bool] = None) -> bool:
-    """The effective state is known (TELEMETRY_CONFIG landed, or the fallback
-    fired). First call -> CONNECTED_TELEMETRY_*; later calls -> TELEMETRY_NOW_*
-    only on a change. Returns True iff a line was written."""
-    with _tele_lock:
-        return _tele_decide_locked(enabled)
-
-
-def telemetry_on_connect(fallback_s: float = TELEMETRY_FALLBACK_S) -> None:
-    """Called on every successful connect. Arms a <=10 s fallback to the
-    persisted account consent in case TELEMETRY_CONFIG never arrives; a no-op
-    once the startup line has been written."""
-    global _tele_timer
-    with _tele_lock:
-        if _tele_reported is not None or _tele_timer is not None:
-            return
-        t = threading.Timer(fallback_s, _telemetry_fallback)
-        t.daemon = True
-        _tele_timer = t
-    t.start()
-
-
-def _telemetry_fallback() -> None:
-    """Re-checks under the decision lock: if TELEMETRY_CONFIG arrived first,
-    it already decided and the fallback is a no-op."""
-    with _tele_lock:
-        if _tele_reported is not None:
-            return
-        _tele_decide_locked(None)
-
-
 def _reset_for_tests() -> None:
-    global _tele_reported, _tele_timer
     with _lock:
         _emitted_once.clear()
-    with _tele_lock:
-        timer, _tele_timer = _tele_timer, None
-        _tele_reported = None
-    if timer is not None:
-        timer.cancel()

@@ -69,7 +69,7 @@ const PNG_QUALITY           = 0.7;
 // This file's own version, sent on every pull so the
 // node (and the editor) can tell which comcon_sync.js the tab runs. Pinned
 // equal to core/state.py COMCON_VERSION by tests/test_web_version_pin.py.
-const COMCON_WEB_VERSION = "2.3.93";
+const COMCON_WEB_VERSION = "2.3.95";
 let _embedModeActive = false;
 // In embedded mode, suppress all workflow pushes until we receive the first
 // LOAD_WORKFLOW command. Without this, ComfyUI's auto-loaded startup workflow
@@ -786,13 +786,23 @@ function _captureFallbackFactors(factor) {
     return [factor, 4, 2].filter((f, i, all) => f > 1 && f <= factor && all.indexOf(f) === i);
 }
 
+// A fallback to the live canvas carries WHY each factor failed (`note`, e.g. "4:empty 7416x3780"),
+// so the backend's EDITOR_SNAPSHOT_LOW_RES line names the cause with debug off.
 function _captureCanvasAtFactor(lc, canvas, factor) {
+    const notes = [];
     for (const f of _captureFallbackFactors(factor)) {
-        const r = _renderCanvasAtFactor(lc, canvas, f);
+        const r = _renderCanvasAtFactor(lc, canvas, f, notes);
         if (r) return r;
         comconLog.diag("_captureCanvasAtFactor: factor " + f + " failed, trying lower");
     }
-    return _liveCanvasResult(lc, canvas);
+    return { ..._liveCanvasResult(lc, canvas), note: notes.join(",") };
+}
+
+// True when an editor load's high-res capture did not land above factor 1 for
+// the workflow it pinned: retry once.
+function _editorLoadNeedsHighResRetry(lastPush, workflowId) {
+    if (!workflowId) return false;
+    return !lastPush || lastPush.workflowId !== workflowId || !(lastPush.factor > 1);
 }
 
 function _liveCanvasResult(lc, canvas) {
@@ -808,20 +818,22 @@ function _liveCanvasResult(lc, canvas) {
 }
 
 // One render at `factor` (> 1); null when it did not produce an image.
-function _renderCanvasAtFactor(lc, canvas, factor) {
-    const _liveResult = () => null;   // no image at this factor: the caller falls back (lower factor, then live)
+function _renderCanvasAtFactor(lc, canvas, factor, notes = []) {
+    // No image at this factor: the caller falls back (lower factor, then
+    // live). `why` is recorded for the push's capture_note.
+    const _liveResult = (why) => { notes.push(factor + ":" + why); return null; };
 
     if (factor <= 1) {
-        return _liveResult();
+        return _liveResult("factor");
     }
     const cssW = canvas.clientWidth;
     const cssH = canvas.clientHeight;
     if (!cssW || !cssH) {
-        return _liveResult();
+        return _liveResult("unsized " + cssW + "x" + cssH);
     }
     const graph = app.graph;
     if (!graph) {
-        return _liveResult();
+        return _liveResult("no-graph");
     }
 
     // High-res via LIVE canvas resize.
@@ -862,6 +874,7 @@ function _renderCanvasAtFactor(lc, canvas, factor) {
     const origOffsetY = Number(lc.ds?.offset?.[1]) || 0;
 
     let dataUrl = null;
+    let failWhy = "";   // for the push's capture_note when this factor yields nothing
     try {
         canvas.width = buffW;
         canvas.height = buffH;
@@ -917,15 +930,20 @@ function _renderCanvasAtFactor(lc, canvas, factor) {
             // ceiling, but log a warning if it ever fires so we notice.
             if (typeof dataUrl === "string" && dataUrl.length < 50) {
                 comconLog.diag("_captureCanvasAtFactor: toDataURL returned empty (" + dataUrl.length + " bytes) -- buffer likely exceeded the browser's max canvas size (" + canvas.width + "×" + canvas.height + " = " + Math.round(canvas.width * canvas.height / 1_000_000) + " MP)");
+                failWhy = "empty " + canvas.width + "x" + canvas.height;
                 dataUrl = null;
             }
         } catch (e) {
             comconLog.diag("_captureCanvasAtFactor: webp toDataURL failed; retrying PNG:", e);
             try { dataUrl = canvas.toDataURL("image/png"); }
-            catch (e2) { comconLog.diag("_captureCanvasAtFactor: png toDataURL failed:", e2); }
+            catch (e2) {
+                comconLog.diag("_captureCanvasAtFactor: png toDataURL failed:", e2);
+                failWhy = "todataurl-threw " + String(e2?.message || e2).slice(0, 60);
+            }
         }
     } catch (err) {
         comconLog.diag("_captureCanvasAtFactor: live-resize render failed:", err);
+        failWhy = "render-threw " + String(err?.message || err).slice(0, 60);
     } finally {
         // Restore the live canvas state — must happen even on throw.
         try {
@@ -952,7 +970,7 @@ function _renderCanvasAtFactor(lc, canvas, factor) {
     }
 
     if (!dataUrl) {
-        return null;   // the canvas is restored; the caller tries a lower factor
+        return _liveResult(failWhy || "no-data");   // the canvas is restored; the caller tries a lower factor
     }
 
     // Hotspot transform metadata for the rendered image.
@@ -983,7 +1001,9 @@ function _renderCanvasAtFactor(lc, canvas, factor) {
     };
 }
 
-async function captureAndPushPng(allowHighRes = false) {
+// `reason` names the caller (load / load-retry / layer1 / change / periodic /
+// startup) for the push's capture_reason.
+async function captureAndPushPng(allowHighRes = false, reason = "change") {
     // The high-res render is gated behind `allowHighRes` (default false).
     // Periodic / Layer-1 / afterChange callers don't pass anything → factor 1,
     // plain live canvas capture. Only the explicit editor load_workflow handler
@@ -1105,6 +1125,12 @@ async function captureAndPushPng(allowHighRes = false) {
                     freshness_hash: freshnessHash,
                     // Telemetry - backend logs this; not required for behaviour.
                     capture_factor: usedFactor,
+                    // Telemetry for the backend's EDITOR_SNAPSHOT_LOW_RES line:
+                    // who captured, the factor asked, and why
+                    // every high-res factor failed when it fell back.
+                    capture_reason: reason,
+                    capture_factor_asked: factor,
+                    capture_note: result.note || "",
                 };
             });
             if (!sent || !rec) return;
@@ -1618,8 +1644,19 @@ async function checkPendingCommand() {
             // factor N. This is the ONLY call site that opts in to high-res
             // capture; periodic / Layer-1 / afterChange all stay on factor 1
             // (the high-res render is expensive and resizes the live canvas).
-            await captureAndPushPng(true);
+            await captureAndPushPng(true, "load");
             comconLog.diag("load_workflow → captureAndPushPng done");
+            // A just-opened tab can fail every high-res factor once (the live
+            // canvas, factor 1, lands under the editor's id and nothing
+            // replaces it). Retry the high-res capture ONCE after a beat;
+            // a higher factor replaces the low one (no-downgrade guard).
+            if (_editorLoadNeedsHighResRetry(_lastPngPush, _currentWorkflowId)) {
+                comconLog.diag("load_workflow → high-res capture landed at factor " + _lastPngPush.factor + "; retrying once");
+                await new Promise(r => setTimeout(r, 1000));
+                _lastCapturedContentHash = "";
+                _lastCapturedDsKey = "";
+                await captureAndPushPng(true, "load-retry");
+            }
             // Mark the Comcon tab clean again ONLY while it still holds exactly
             // what Comcon loaded (the stamp's content hash), or it changed with
             // NO user input since the stamp (ComfyUI's first-draw node-size /
@@ -2187,7 +2224,7 @@ app.registerExtension({
                             // Same rationale as the load_workflow handler above.
                             _lastCapturedContentHash = "";
                             _lastCapturedDsKey = "";
-                            await captureAndPushPng();
+                            await captureAndPushPng(false, "layer1");
                         }, 300);
                     }
                     return result;
@@ -2305,7 +2342,7 @@ app.registerExtension({
             // The editor's clear_workflow command resets `_currentWorkflowId`
             // back to "" so periodic resumes when the editor closes.
             if (_currentWorkflowId) return;
-            await captureAndPushPng();
+            await captureAndPushPng(false, "periodic");
         }, PNG_INTERVAL_MS);
 
         // ── Initial push on startup ───────────────────────────────────────────
@@ -2324,7 +2361,14 @@ app.registerExtension({
                 if (json !== null) {
                     lastPushedHash = hashString(json);
                 }
-                await captureAndPushPng();
+                // Gated like the periodic capture: this one-shot can fire late in a
+                // throttled just-opened tab, after an editor load pinned its
+                // workflow_id; a factor-1 push then lands under that id.
+                if (_isLayerOneSuppressed() || _currentWorkflowId) {
+                    comconLog.diag("startup capture skipped: editor load pinned or in flight");
+                } else {
+                    await captureAndPushPng(false, "startup");
+                }
                 comconLog.diag("Initial workflow pushed on startup");
             } else {
                 comconLog.diag("Embedded mode -- skipping initial push (waiting for LOAD_WORKFLOW)");

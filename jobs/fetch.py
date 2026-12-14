@@ -30,7 +30,6 @@ from ..core.state import diag
 from ..core.backends import get_httpx_module, HTTP_BACKEND
 from ..core.http_pool import http_for
 from ..core import state
-from ..core import console as _console
 from ..storage.jobs import mark_job_synced
 
 
@@ -148,19 +147,6 @@ def _claim_retry_wait(retry_after) -> float:
         return 2.0
 
 
-_JOB_FAILED_REASON_MAX = 160
-
-
-def _job_failed_reason(error_code) -> str:
-    """The {reason} field of JOB_FAILED: the failure's structured CODE only
-    (jobs/error_codes: an exception class, ``http_400:<type>``, or a fixed
-    node code), never the error text -- that text may embed the user's prompt
-    Full detail stays on the dashboard."""
-    from .error_codes import safe_code
-    code = safe_code(error_code)[:_JOB_FAILED_REASON_MAX]
-    return code or "unknown error"
-
-
 def poll_post_result(
     server_url: str,
     worker_token: str,
@@ -251,13 +237,6 @@ def poll_post_result(
     node_id = parsed.get("node_id")
     node_type = parsed.get("node_type")
     traceback = parsed.get("traceback")
-
-    if status == "failed":
-        # Every failed job's result goes through here --
-        # the ONE place a failure is finalized on the node. One user line per
-        # job id (a sync-queue retry of the same result does not repeat it).
-        _console.user("JOB_FAILED", once_key=str(job_id),
-                      reason=_job_failed_reason(parsed.get("error_code")))
 
     url = server_url.rstrip("/") + f"/api/worker/job/{job_id}/result"
     headers = {"X-Worker-Token": worker_token, "X-Worker-Hostname": state.worker_hostname, "Content-Type": "application/json"}

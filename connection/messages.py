@@ -703,12 +703,12 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
         set_cached_tier(tier)
         state.tunnel_chunks = _parse_tunnel_chunks(data.get("tunnel_chunks"))
         diag.debug("[Comcon] HELLO_ACK received -- tier cached as '%s'", tier)
-        # The ONE startup line (CONNECTED_TELEMETRY_*): written when the effective
-        # state is KNOWN (TELEMETRY_CONFIG), or <=10 s after the server ACCEPTED
-        # this machine. An open socket is not acceptance: a refused token is closed
-        # right after it, so "Connected" would be followed by "Not signed in".
+        # The ONE startup line, written once per process when the server
+        # ACCEPTED this machine. An open socket is not acceptance: a refused
+        # token is closed right after it, so "Connected" would be followed by
+        # "Not signed in".
         from ..core import console as _console
-        _console.telemetry_on_connect()
+        _console.user("CONNECTED", once=True)
         if data.get("update_available"):
             state.update_available = True
             state.latest_version = data.get("latest_version", "")
@@ -1193,12 +1193,12 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
             diag.debug("[Comcon] TELEMETRY_CONFIG received: telemetry_enabled=%s", enabled)
         except Exception:
             diag.exception("[Comcon] TELEMETRY_CONFIG handler failed")
-        # The effective state is now KNOWN --
-        # the first time this process learns it, the ONE startup line
-        # (CONNECTED_TELEMETRY_*); later only a change (TELEMETRY_NOW_*). Read
-        # from the effective master core.config.telemetry_effectively_enabled.
-        from ..core import console as _console
-        _console.telemetry_state_known()
+        # The backend sends this right after HELLO_ACK on every connect. When
+        # the ACCOUNT switch on comcon.run is off, ask once per process. The
+        # line names that switch, so the node's own local flag never triggers it.
+        if not enabled:
+            from ..core import console as _console
+            _console.user("TELEMETRY_OFF", once=True)
 
     elif msg_type == "WORKER_SETTINGS_UPDATE":
         # Backend pushes worker-level settings so the

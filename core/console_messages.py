@@ -24,29 +24,17 @@ from dataclasses import dataclass
 PREFIX = "[Comcon]"
 APPROVED_2026_10_08 = "founder 2026-10-08"
 APPROVED_2026_12_03 = "founder 2026-12-03"   # node 2.3.89 PAIRING_CODE
+APPROVED_2026_12_14 = "founder 2026-12-14"   # node 2.3.95 minimum console
 
-# Entries moved VERBATIM from reviewed text that predates the one
-# prefix (boxes and the separate-process helpers). Frozen as-is; they are the
-# only entries allowed to not start with PREFIX.
+# The auto-start viewer prints into a window of its own, under its own title,
+# so its lines carry no prefix. Every other entry starts with PREFIX.
 VERBATIM_LEGACY_IDS = frozenset({
-    "DUPLICATE_COMFYUI",
-    "DUPLICATE_COMFYUI_PORT",
-    "LAUNCHER_TAKEOVER_START",
-    "LAUNCHER_TAKEOVER_RENDERING",
-    "LAUNCHER_TAKEOVER_FAILED",
-    "LAUNCHER_TAKEOVER_REFUSED",
-    "SUPERVISOR_MOVED_OLD_WINDOW",
-    "DRIVE_WAIT",
-    "DRIVE_MISSING_SUMMARY",
     "BOOT_VIEWER_BANNER",
     "BOOT_VIEWER_RELAUNCH_BANNER",
     "BOOT_VIEWER_STARTED",
     "BOOT_VIEWER_ENDED",
     "BOOT_VIEWER_MOVED",
     "BOOT_VIEWER_ATTACHED_QUIET",
-    "LAUNCH_YIELD_TO_USER",
-    "BOOT_GUARD_RECOVER",
-    "BOOT_GUARD_NOOP",
 })
 
 
@@ -71,25 +59,20 @@ class Msg:
         )
 
 
-_BOX = "=" * 74
-
 _ENTRIES = (
-    # node 2.3.89 pairing (core/pairing.py): written ONLY to the original terminal fd + an owner-only file, never
+    # Pairing (core/pairing.py): written ONLY to the original terminal fd + an owner-only file, never
     # through console.user / logging (ComfyUI serves its log without a login at /internal/logs).
     Msg("PAIRING_CODE", "info", "user",
         "[Comcon] Pairing code: {code} (works for 10 minutes). Type it in the Comcon panel in ComfyUI to pair "
         "this browser.", approved=APPROVED_2026_12_03),
-    Msg("CONNECTED_TELEMETRY_OFF", "info", "user",
-        '[Comcon] Connected to {server}. Usage analytics is off. To help improve '
-        'Comcon, turn it on in Comcon Settings → Privacy → '
-        '"Share usage and diagnostics data".'),
-    Msg("CONNECTED_TELEMETRY_ON", "info", "user",
-        "[Comcon] Connected to {server}. Usage analytics is on. Thank you "
-        "(usage counts and file names, never your prompts or images)."),
-    Msg("TELEMETRY_NOW_ON", "info", "user",
-        "[Comcon] Usage analytics is now on."),
-    Msg("TELEMETRY_NOW_OFF", "info", "user",
-        "[Comcon] Usage analytics is now off."),
+    # The ONE line of a normal start, written when the server accepts this machine.
+    Msg("CONNECTED", "info", "user",
+        "[Comcon] Connected to {server}.", approved=APPROVED_2026_12_14),
+    # Once per process, when the account's usage data sharing is off.
+    Msg("TELEMETRY_OFF", "info", "user",
+        '[Comcon] Usage data sharing is off. To help improve Comcon, turn on '
+        '"Share usage and diagnostics data" in Settings, Privacy on comcon.run.',
+        approved=APPROVED_2026_12_14),
     Msg("NOT_SIGNED_IN", "info", "user",
         "[Comcon] Not signed in. Open the Comcon panel in ComfyUI to connect this machine."),
     Msg("UNREACHABLE", "warning", "user",
@@ -97,8 +80,8 @@ _ENTRIES = (
     Msg("RECONNECTED", "info", "user",
         "[Comcon] Reconnected to {server}."),
     Msg("AUTH_INVALID", "error", "user",
-        "[Comcon] This machine's sign-in is no longer valid. Open the Comcon panel "
-        "to sign in again."),
+        "[Comcon] This machine's sign-in has expired. Open the Comcon panel to sign in again.",
+        approved=APPROVED_2026_12_14),
     Msg("DUPLICATE_CONNECTION", "error", "user",
         "[Comcon] Another ComfyUI on this machine is already connected to Comcon. "
         "Close it, or restart this one."),
@@ -106,57 +89,50 @@ _ENTRIES = (
         "[Comcon] Can't connect: this computer's clock is off by about {seconds} "
         "seconds. Turn on automatic date and time, then restart ComfyUI."),
     Msg("MISSING_DEPENDENCY", "error", "user",
-        '[Comcon] Missing Python package "{package}". Run scripts\\install.bat (Windows) or '
-        "scripts/install.sh, or python -m pip install -r requirements.txt with the Python "
-        "that runs ComfyUI, then restart ComfyUI."),
+        '[Comcon] Missing Python package "{package}". Run scripts/install.sh '
+        "(scripts\\install.bat on Windows), then restart ComfyUI.",
+        approved=APPROVED_2026_12_14),
     Msg("REMOTE_STOP", "warning", "user",
         "[Comcon] Stopping ComfyUI (requested from your Comcon dashboard)."),
-    Msg("JOB_FAILED", "warning", "user",
-        "[Comcon] A Comcon job failed: {reason}. Details are on your dashboard."),
-    # Duplicate-launch boxes, moved verbatim
-    # from __init__.py (only the %-placeholders became named fields).
-    # Restart and take-over lines.
+    # Launch windows: a second start, a take-over, a missing drive.
     Msg("DUPLICATE_COMFYUI", "warning", "user",
-        "COMCON: another ComfyUI (pid {pid}) is running under its own manager, so this "
-        "start is cancelled. Stop it there first, then start again."),
+        "[Comcon] Another ComfyUI (pid {pid}) is running under its own manager, so this "
+        "start stops. Stop that one first.", approved=APPROVED_2026_12_14),
     Msg("LAUNCHER_TAKEOVER_START", "warning", "user",
-        "COMCON: ComfyUI is already running here (pid {pid}, {state}). Restarting it in "
-        "this window: stopping the old one (up to 30 s)..."),
+        "[Comcon] ComfyUI is already running here (pid {pid}, {state}). Restarting it in "
+        "this window (up to 30 s)...", approved=APPROVED_2026_12_14),
     Msg("LAUNCHER_TAKEOVER_RENDERING", "warning", "user",
-        "COMCON: ComfyUI (pid {pid}) is rendering a job. Press any key to restart it here "
-        "anyway, or wait 30 s: this start is cancelled and the render continues."),
-    # 2.3.64: never promise the window closes
-    # (a .bat with `pause` keeps it open); say what happens to THIS start.
+        "[Comcon] ComfyUI (pid {pid}) is rendering. Press any key to restart it here, "
+        "or wait 30 s to cancel this start; the render continues.", approved=APPROVED_2026_12_14),
+    # Never promise the window closes (a .bat with `pause` keeps it open);
+    # say what happens to THIS start.
     Msg("LAUNCHER_TAKEOVER_REFUSED", "info", "user",
-        "COMCON: no key pressed, so this start is cancelled. The render continues in the "
-        "other window. You can close this window."),
-    # 2.3.66: a start waits for the
-    # drive that held its custom nodes / models at the last good start; then one line.
+        "[Comcon] No key pressed, so this start is cancelled and the render continues. "
+        "You can close this window.", approved=APPROVED_2026_12_14),
+    # A start waits for the drive that held its custom nodes / models at the
+    # last good start; then one line.
     Msg("DRIVE_WAIT", "info", "user",
-        "COMCON: waiting up to {minutes} min for the drive with your custom nodes/models "
-        "({path}) to appear; ComfyUI starts as soon as it is there."),
+        "[Comcon] Waiting up to {minutes} min for the drive with your custom nodes "
+        "({path}).", approved=APPROVED_2026_12_14),
     Msg("DRIVE_MISSING_SUMMARY", "warning", "user",
-        "COMCON: {count} custom nodes are missing because their folder is not available "
-        "({path}). Mount the drive, then restart ComfyUI."),
+        "[Comcon] {count} custom nodes did not load: their drive is not available "
+        "({path}). Mount it, then restart ComfyUI.", approved=APPROVED_2026_12_14),
     # Printed by the OLD supervisor into its ComfyUI's window on a take-over stop.
     Msg("SUPERVISOR_MOVED_OLD_WINDOW", "info", "user",
-        "COMCON: ComfyUI moved to the window you just started. You can close this window."),
-    # a take-over whose stop nobody answered is not a
-    # duplicate on the port (it once printed the port box for it).
-    # 2.3.63: an automatic start after a
-    # reboot finds the user's own launch already starting, and stops (prestartup).
+        "[Comcon] ComfyUI moved to the window you just started. You can close this window.",
+        approved=APPROVED_2026_12_14),
+    # An automatic start after a reboot finds the user's own launch already
+    # starting, and stops (prestartup).
     Msg("LAUNCH_YIELD_TO_USER", "info", "user",
-        "COMCON: ComfyUI is already starting in the window you opened, so this automatic "
-        "start stops."),
+        "[Comcon] ComfyUI is already starting in the window you opened, so this automatic "
+        "start stops.", approved=APPROVED_2026_12_14),
+    # A take-over whose stop nobody answered is not a duplicate on the port.
     Msg("LAUNCHER_TAKEOVER_FAILED", "warning", "user",
-        "COMCON: ComfyUI is already running here and its manager did not answer, so this "
-        "start is cancelled; the running ComfyUI is untouched. Wait a moment and start again."),
+        "[Comcon] ComfyUI is already running here and did not answer, so this start stops. "
+        "Try again in a moment.", approved=APPROVED_2026_12_14),
     Msg("DUPLICATE_COMFYUI_PORT", "warning", "user",
-        "\n" + _BOX + "\n"
-        "  COMCON: another ComfyUI is already listening on port {port}. THIS\n"
-        "  start is a DUPLICATE and stops cleanly before its own\n"
-        "  bind fails. Your running ComfyUI is UNAFFECTED.\n"
-        + _BOX + "\n"),
+        "[Comcon] Another ComfyUI is already using port {port}, so this start stops. "
+        "The running one is not affected.", approved=APPROVED_2026_12_14),
     # boot_console.py (the read-only auto-start viewer, a separate process).
     Msg("BOOT_VIEWER_RELAUNCH_BANNER", "info", "user",
         "Comcon restarted ComfyUI after it stopped. Closing this window does not stop "
@@ -179,10 +155,13 @@ _ENTRIES = (
         "ComfyUI is running, but its output goes to the program that started it, not to "
         "this window. You can close this window; it does not stop ComfyUI."),
     # boot_recovery_guard.py (a separate process, writes to its own stderr).
+    # Silent when ComfyUI simply stays off; a crash-loop halt needs the user.
     Msg("BOOT_GUARD_RECOVER", "info", "user",
-        "[Comcon boot-guard] desired-state='running' -> recovering ComfyUI"),
-    Msg("BOOT_GUARD_NOOP", "info", "user",
-        "[Comcon boot-guard] {reason} -> leaving ComfyUI off"),
+        "[Comcon] Starting ComfyUI: it was running before the restart.",
+        approved=APPROVED_2026_12_14),
+    Msg("BOOT_GUARD_HALTED", "warning", "user",
+        "[Comcon] ComfyUI is not started automatically: it stopped after repeated crashes. "
+        "Start it yourself when ready.", approved=APPROVED_2026_12_14),
 )
 
 CATALOG: "dict[str, Msg]" = {m.id: m for m in _ENTRIES}

@@ -1,6 +1,18 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.95] - 2026-12-14
+### Changed
+- The ComfyUI console carries less: a normal start prints one line, `[Comcon] Connected to comcon.run.`, plus one line asking you to turn on "Share usage and diagnostics data" when it is off. Everything else the node prints is a problem or a step you need to take, each as one short line under the one `[Comcon]` prefix (the launch-window lines no longer say `COMCON:`, and the duplicate-port box is one line).
+### Removed
+- The privacy wording from the start line, and the "Usage analytics is now on/off" lines. What the setting covers is in the privacy policy.
+- The "A Comcon job failed" line: ComfyUI already prints the failure, and the full error is on your dashboard.
+- The data directory line from the installer, and the start-after-reboot guard's line when ComfyUI simply stays off.
+
+## [2.3.94] - 2026-12-14
+### Fixed
+- The workflow picture comcon.run shows for your editor is no longer saved at low resolution when ComfyUI is still starting: the capture waits for the page to be ready, and a capture that lands at low resolution tries once more at full resolution. When a low-resolution picture still happens, the worker now tells comcon.run why, so the cause can be found.
+
 ## [2.3.93] - 2026-12-13
 ### Added
 - Each output file the worker reports now names the ComfyUI node that wrote it (`node_id`), on every path: the live run events and the history fallbacks. With two Save Image nodes in a workflow, comcon.run can chain the image you picked from the right node, and never a Preview Image. Older comcon.run servers ignore the new field.

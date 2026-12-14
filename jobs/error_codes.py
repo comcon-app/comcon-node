@@ -6,7 +6,7 @@ A ComfyUI failure carries user content: a ``/prompt`` 400 body lists
 ``node_errors[].errors[].extra_info.received_value`` (the prompt text itself),
 ``details``/``message`` strings quote input values, and an ``execution_error``
 ``exception_message`` may embed any text the node saw. None of that may reach
-a log line (diag file or console) or the JOB_FAILED console line.
+a log line (diag file or console).
 
 This module turns a failure into STRUCTURED, NON-CONTENT fields only:
 error ``type`` codes, node ids, ``class_type`` names, exception class names,

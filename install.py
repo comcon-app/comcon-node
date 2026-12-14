@@ -59,7 +59,6 @@ get_data_dir = _canonical_gdd if _canonical_gdd is not None else _local_get_data
 def main():
     data_dir = get_data_dir()
     os.makedirs(data_dir, exist_ok=True)
-    print(f"[Comcon] Data directory: {data_dir}")
     print("[Comcon] Install complete. Restart ComfyUI to activate.")
 
 
