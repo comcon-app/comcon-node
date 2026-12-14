@@ -1,6 +1,10 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.93] - 2026-12-13
+### Added
+- Each output file the worker reports now names the ComfyUI node that wrote it (`node_id`), on every path: the live run events and the history fallbacks. With two Save Image nodes in a workflow, comcon.run can chain the image you picked from the right node, and never a Preview Image. Older comcon.run servers ignore the new field.
+
 ## [2.3.92] - 2026-12-10
 ### Fixed
 - A model file you add to ComfyUI (a LoRA, checkpoint, VAE or ControlNet) shows up on comcon.run within about a minute. Before, the worker sent its model list again only every 12 minutes or so, so a new file could stay invisible for up to 15 minutes.

@@ -330,6 +330,9 @@ def _monitor_default_timeout_seconds() -> float:
 
 
 _MONITOR_DEFAULT_TIMEOUT_SECONDS: float = _monitor_default_timeout_seconds()
+# How often the monitor wakes to poll /history while the WS is silent (a
+# module constant so the in-loop history path is testable without a 5 s wait).
+_MONITOR_POLL_INTERVAL_SECONDS: float = 5
 
 
 def monitor_comfyui_ws(
@@ -478,21 +481,14 @@ def monitor_comfyui_ws(
                 diag.debug("[Comcon-Monitor] Job %s: all %d nodes finished", job_id, len(nodes))
 
         elif mtype == "executed":
-            outputs = mdata.get("output", {})
-            for _key, val in outputs.items():
-                if isinstance(val, list):
-                    for item in val:
-                        if isinstance(item, dict) and item.get("filename"):
-                            output_filenames.append(item["filename"])
-                            output_files.append({
-                                "filename": item["filename"],
-                                "subfolder": item.get("subfolder", ""),
-                                "type": item.get("type", "output"),
-                            })
-                            diag.debug(
-                                "[Comcon-Monitor] Job %s: captured output %s (type=%s)",
-                                job_id, item["filename"], item.get("type", "?"),
-                            )
+            # 2.3.93: data.node names the node that wrote these files.
+            for desc in _output_files_from_node(mdata.get("node"), mdata.get("output", {})):
+                output_filenames.append(desc["filename"])
+                output_files.append(desc)
+                diag.debug(
+                    "[Comcon-Monitor] Job %s: captured output %s (type=%s node=%s)",
+                    job_id, desc["filename"], desc["type"], desc.get("node_id", "?"),
+                )
 
         elif mtype in ("execution_error",):
             err = mdata.get("exception_message") or "Unknown ComfyUI execution error"
@@ -554,7 +550,7 @@ def monitor_comfyui_ws(
         t = threading.Thread(target=ws.run_forever, daemon=True)
         t.start()
 
-        poll_interval = 5
+        poll_interval = _MONITOR_POLL_INTERVAL_SECONDS
         elapsed = 0
         while not finished.is_set() and elapsed < timeout_seconds:
             finished.wait(timeout=poll_interval)
@@ -571,19 +567,8 @@ def monitor_comfyui_ws(
                         status_info = entry.get("status", {})
                         if status_info.get("completed"):
                             # Extract filenames from outputs
-                            _hist_filenames = []
-                            _hist_files = []
-                            for _nid, nout in entry.get("outputs", {}).items():
-                                for img_list in nout.values():
-                                    if isinstance(img_list, list):
-                                        for img in img_list:
-                                            if isinstance(img, dict) and img.get("filename"):
-                                                _hist_filenames.append(img["filename"])
-                                                _hist_files.append({
-                                                    "filename": img["filename"],
-                                                    "subfolder": img.get("subfolder", ""),
-                                                    "type": img.get("type", "output"),
-                                                })
+                            _hist_files = _output_files_from_history(entry.get("outputs", {}))
+                            _hist_filenames = [f["filename"] for f in _hist_files]
                             if _hist_filenames:
                                 # NODE-2376: the WS "executed" event may already
                                 # have captured these (both can land in one tick).
@@ -625,17 +610,9 @@ def monitor_comfyui_ws(
                     hist = json.loads(hr.read().decode("utf-8"))
                     if prompt_id in hist:
                         entry = hist[prompt_id]
-                        for _nid, nout in entry.get("outputs", {}).items():
-                            for img_list in nout.values():
-                                if isinstance(img_list, list):
-                                    for img in img_list:
-                                        if isinstance(img, dict) and img.get("filename"):
-                                            output_filenames.append(img["filename"])
-                                            output_files.append({
-                                                "filename": img["filename"],
-                                                "subfolder": img.get("subfolder", ""),
-                                                "type": img.get("type", "output"),
-                                            })
+                        for desc in _output_files_from_history(entry.get("outputs", {})):
+                            output_filenames.append(desc["filename"])
+                            output_files.append(desc)
                         if output_filenames:
                             diag.info(
                                 "[Comcon-Monitor] Job %s: recovered %d filenames from history fallback (attempt %d)",
@@ -756,20 +733,8 @@ def poll_history_for_completion(
                 hist = json.loads(r.read().decode("utf-8"))
                 if prompt_id in hist:
                     entry = hist[prompt_id]
-                    outputs = entry.get("outputs", {})
-                    filenames = []
-                    files_meta: list[dict] = []
-                    for _nid, nout in outputs.items():
-                        for images_list in nout.values():
-                            if isinstance(images_list, list):
-                                for img in images_list:
-                                    if isinstance(img, dict) and img.get("filename"):
-                                        filenames.append(img["filename"])
-                                        files_meta.append({
-                                            "filename": img["filename"],
-                                            "subfolder": img.get("subfolder", ""),
-                                            "type": img.get("type", "output"),
-                                        })
+                    files_meta = _output_files_from_history(entry.get("outputs", {}))
+                    filenames = [f["filename"] for f in files_meta]
                     status = entry.get("status", {})
                     if status.get("completed"):
                         # Persist result locally before sending
@@ -863,6 +828,45 @@ def _chain_next_job(
         t.start()
     else:
         diag.debug("[Comcon] _chain_next_job: no pending jobs -- worker idle")
+
+
+def _output_files_from_node(node_id, node_output) -> list[dict]:
+    """The output file descriptors ONE ComfyUI node reported (2.3.93).
+
+    ``node_output`` is that node's ui output dict (a WS ``executed`` event's
+    ``data.output`` or one ``/history`` ``outputs[node_id]`` value). Each file
+    becomes ``{filename, subfolder, type, node_id}``; ``node_id`` is the
+    ComfyUI node id string (the history key / ``executed`` ``data.node``), so
+    the backend can tell two Save nodes, or a Save and a Preview, apart when a
+    chain picks an image. Unknown id (None) -> the field is left out, never
+    guessed. The ONE descriptor builder: every collection path calls it.
+    """
+    files: list[dict] = []
+    if not isinstance(node_output, dict):
+        return files
+    for val in node_output.values():
+        if not isinstance(val, list):
+            continue
+        for item in val:
+            if isinstance(item, dict) and item.get("filename"):
+                desc = {
+                    "filename": item["filename"],
+                    "subfolder": item.get("subfolder", ""),
+                    "type": item.get("type", "output"),
+                }
+                if node_id is not None:
+                    desc["node_id"] = str(node_id)
+                files.append(desc)
+    return files
+
+
+def _output_files_from_history(outputs) -> list[dict]:
+    """Every node's files from a ``/history`` entry's ``outputs`` dict, in its order."""
+    files: list[dict] = []
+    if isinstance(outputs, dict):
+        for nid, nout in outputs.items():
+            files.extend(_output_files_from_node(nid, nout))
+    return files
 
 
 def _merge_new_outputs(names: list, files: list, new_names: list, new_files: list) -> None:
