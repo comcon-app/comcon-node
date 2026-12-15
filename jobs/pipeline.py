@@ -408,6 +408,8 @@ def monitor_comfyui_ws(
     # output_filenames stays bare-filename-only (a backend contract).
     output_files: list[dict] = []
     finished = threading.Event()
+    # Set by ComfyUI's execution_interrupted for this prompt.
+    interrupted = threading.Event()
     error_msg: list[str] = []
     # Structured fields from ComfyUI's execution_error message (node_id/node_type/
     # traceback). Kept RAW here -- the backend error_signature module is the sole
@@ -569,6 +571,15 @@ def monitor_comfyui_ws(
                 diag.info("[Comcon-Monitor] Job %s execution finished (prompt %s)", job_id, prompt_id)
                 finished.set()
 
+        elif mtype == "execution_interrupted":
+            # An interrupted prompt (a cancel while it renders) ends here: no
+            # outputs will come, so the monitor ends at once and skips the
+            # /history fallback retries (4 s of sleep that kept the worker idle).
+            # Another prompt's interrupt never gets here (the prompt filter above).
+            diag.info("[Comcon-Monitor] Job %s interrupted (prompt %s)", job_id, prompt_id)
+            interrupted.set()
+            finished.set()
+
         elif mtype == "execution_success":
             # `execution_cached` must not be treated as a
             # completion signal. It is NOT a completion event, ComfyUI
@@ -648,7 +659,7 @@ def monitor_comfyui_ws(
     # was missed or had an unexpected format.
     # Retry up to 3 times with 2s delay — ComfyUI may set `completed: true` in
     # the status before the outputs dict is fully populated (race condition).
-    if not output_filenames and not error_msg:
+    if not output_filenames and not error_msg and not interrupted.is_set():
         for _hist_retry in range(3):
             if _hist_retry > 0:
                 time.sleep(2)
@@ -686,6 +697,12 @@ def monitor_comfyui_ws(
         except Exception as e:
             diag.debug("[Comcon-Monitor] Failed to record generation time for job %s: %s", job_id, e)
 
+    # A stop pressed in ComfyUI itself (not a Comcon cancel) interrupts the
+    # prompt with no outputs: that job did not complete, it was stopped.
+    stopped_in_comfyui = interrupted.is_set() and not output_filenames and not error_msg
+    if stopped_in_comfyui:
+        error_msg.append("Stopped in ComfyUI")
+
     # Persist result locally before attempting to send to backend
     if error_msg:
         try:
@@ -698,10 +715,11 @@ def monitor_comfyui_ws(
             )
         except Exception as e:
             diag.warning("[Comcon-Monitor] Failed to persist local failure for job %s: %s", job_id, e)
-        try:
-            record_error(error_msg[0])
-        except Exception as e:
-            diag.debug("[Comcon-Monitor] Failed to record error metric for job %s: %s", job_id, e)
+        if not stopped_in_comfyui:  # a stop is not an error
+            try:
+                record_error(error_msg[0])
+            except Exception as e:
+                diag.debug("[Comcon-Monitor] Failed to record error metric for job %s: %s", job_id, e)
         if _is_cancelled(str(job_id)):
             diag.info(
                 "[Comcon] Job %s was cancelled locally; skipping result POST", job_id,

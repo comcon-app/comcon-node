@@ -1,6 +1,11 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.97] - 2026-12-15
+### Fixed
+- Stopping a job while it renders no longer leaves the worker idle for several seconds. The node now sees the stop at once and asks for the next job of the run 3 seconds later, as it does for any other stop.
+- A job stopped from ComfyUI's own window now shows as failed ("Stopped in ComfyUI") on your dashboard, not as completed with no pictures.
+
 ## [2.3.96] - 2026-12-14
 ### Fixed
 - Stopping one job of a chained run no longer pauses the rest of the run for 30 seconds. After a stop, the node now asks for the next job again after 3 seconds, so the work that is still ready starts right away. A stop still stops the jobs that depended on the stopped one.
