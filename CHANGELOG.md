@@ -1,6 +1,10 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.96] - 2026-12-14
+### Fixed
+- Stopping one job of a chained run no longer pauses the rest of the run for 30 seconds. After a stop, the node now asks for the next job again after 3 seconds, so the work that is still ready starts right away. A stop still stops the jobs that depended on the stopped one.
+
 ## [2.3.95] - 2026-12-14
 ### Changed
 - The ComfyUI console carries less: a normal start prints one line, `[Comcon] Connected to comcon.run.`, plus one line asking you to turn on "Share usage and diagnostics data" when it is off. Everything else the node prints is a problem or a step you need to take, each as one short line under the one `[Comcon]` prefix (the launch-window lines no longer say `COMCON:`, and the duplicate-port box is one line).

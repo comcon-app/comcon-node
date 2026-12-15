@@ -111,6 +111,19 @@ _job_batches: dict[str, str] = {}
 _recent_cancellations_lock = threading.Lock()
 _RECENT_CANCEL_TTL = 30.0  # seconds (ONE window for both registries -- one fact)
 
+# Resume after a cancel: the chain guard
+# below used to give up for the whole 30 s TTL, so cancelling ONE row of a run
+# left the worker idle for 20-35 s (until the backend's backstop sweep) while
+# the run's other rows were ready. The guard still never claims in the gap right
+# after a cancel (a Stop still stops: P1 of tests/test_stop_cascade_chain.py),
+# but it now asks the BACKEND again once the cancel has been quiet for this long.
+# The backend is the authority: a Stop cancelled every pending row of the batch,
+# so the re-ask gets nothing; a single-row cancel left the rest pending, so the
+# run carries on. A cancel that lands meanwhile pushes the re-ask out again.
+_CHAIN_RESUME_AFTER_CANCEL_S = 3.0
+# batch key (or "" for the coarse / unscopable guard) -> a re-ask is scheduled.
+_chain_resume_pending: set[str] = set()
+
 # job_id -> time.time() of a cancel, kept for the JOB'S LIFETIME
 # (bounded by count, never by the 30 s chain-guard TTL). A job can wait up
 # to comfy_ready.JOB_READY_WAIT_S before its /prompt POST; a cancel that lands
@@ -182,8 +195,9 @@ def _mark_recent_cancellation(job_id: str, batch_id: Optional[str] = None) -> No
             _unscopable_cancel_at = now
 
 
-def _batch_was_cancelled(batch_id: Optional[str]) -> bool:
-    """True if a cancellation landed for THIS batch within the TTL window."""
+def _batch_was_cancelled(batch_id: Optional[str], window: Optional[float] = None) -> bool:
+    """True if a cancellation landed for THIS batch within the TTL window (or
+    within ``window`` seconds, the re-ask settle, when given)."""
     if not batch_id:
         return False
     now = time.time()
@@ -194,12 +208,13 @@ def _batch_was_cancelled(batch_id: Optional[str]) -> bool:
         if now - ts > _RECENT_CANCEL_TTL:
             _recent_cancelled_batches.pop(str(batch_id), None)
             return False
-        return True
+        return window is None or now - ts <= window
 
 
-def _has_unscopable_cancellation() -> bool:
+def _has_unscopable_cancellation(window: Optional[float] = None) -> bool:
     """True if a cancellation we could NOT attribute to a batch is still in the
-    TTL window. Such a cancel suppresses every chain (pre-fix behaviour)."""
+    TTL window (or within ``window`` seconds when given). Such a cancel
+    suppresses every chain (pre-fix behaviour)."""
     global _unscopable_cancel_at
     now = time.time()
     with _recent_cancellations_lock:
@@ -209,7 +224,7 @@ def _has_unscopable_cancellation() -> bool:
         if now - ts > _RECENT_CANCEL_TTL:
             _unscopable_cancel_at = None
             return False
-        return True
+        return window is None or now - ts <= window
 
 
 def _cancel_was_requested(job_id: str) -> bool:
@@ -248,14 +263,47 @@ def _is_cancelled(job_id: str) -> bool:
         return True
 
 
-def _has_recent_cancellation() -> bool:
-    """True if ANY cancellation landed within the TTL window."""
+def _has_recent_cancellation(window: Optional[float] = None) -> bool:
+    """True if ANY cancellation landed within the TTL window (or within
+    ``window`` seconds when given)."""
     now = time.time()
     with _recent_cancellations_lock:
         for k, t in list(_recent_cancellations.items()):
             if now - t > _RECENT_CANCEL_TTL:
                 _recent_cancellations.pop(k, None)
-        return bool(_recent_cancellations)
+        if window is None:
+            return bool(_recent_cancellations)
+        return any(now - t <= window for t in _recent_cancellations.values())
+
+
+def _schedule_chain_resume(delay: float, fn) -> None:
+    """Run ``fn`` once after ``delay`` seconds (a daemon timer). A test seam."""
+    t = threading.Timer(delay, fn)
+    t.daemon = True
+    t.name = "comcon-chain-resume"
+    t.start()
+
+
+def _resume_chain_after_cancel(
+    server_url: str, worker_token: str, finished_job_id: Optional[str], key: str,
+) -> None:
+    """Schedule ONE re-ask of the backend per
+    suppressed batch, once its cancel has been quiet for the settle time."""
+    with _recent_cancellations_lock:
+        if key in _chain_resume_pending:
+            return
+        _chain_resume_pending.add(key)
+
+    def _again() -> None:
+        with _recent_cancellations_lock:
+            _chain_resume_pending.discard(key)
+        _chain_next_job(server_url, worker_token, finished_job_id, _resume=True)
+
+    diag.debug(
+        "[Comcon] _chain_next_job: asking for the next job again in %.0f s "
+        "(the backend says what the cancel left)", _CHAIN_RESUME_AFTER_CANCEL_S,
+    )
+    _schedule_chain_resume(_CHAIN_RESUME_AFTER_CANCEL_S, _again)
 
 
 def apply_node_overrides(workflow_data: dict, overrides: dict) -> dict:
@@ -762,6 +810,7 @@ def poll_history_for_completion(
 
 def _chain_next_job(
     server_url: str, worker_token: str, finished_job_id: Optional[str] = None,
+    _resume: bool = False,
 ) -> None:
     """Claim the next pending job immediately after the current job completes or fails.
 
@@ -780,7 +829,14 @@ def _chain_next_job(
     batch (a legacy job, or an older backend that sends no batch_id), the guard
     falls back to the ORIGINAL coarse "any cancellation" test -- conservative by
     construction, never weaker than the pre-fix behaviour.
+
+    A suppressed chain is not dropped. One re-ask
+    is scheduled for when the cancel has been quiet for
+    _CHAIN_RESUME_AFTER_CANCEL_S (``_resume`` = that re-ask, which judges the
+    cancel against the settle time instead of the 30 s TTL). The backend holds
+    no pending row of a Stopped batch, so a Stop still stops.
     """
+    _window = _CHAIN_RESUME_AFTER_CANCEL_S if _resume else None
     if not state.connected:
         diag.debug("[Comcon] _chain_next_job: WS disconnected -- poll_loop handles dispatch")
         return
@@ -790,26 +846,29 @@ def _chain_next_job(
     # An un-attributable cancellation suppresses everything, whatever batch this
     # job is in: we cannot prove it was not this one. Checked FIRST so the
     # fail-safe cannot be skipped by a job that happens to know its batch.
-    if _has_unscopable_cancellation():
+    if _has_unscopable_cancellation(_window):
         diag.info(
             "[Comcon] _chain_next_job: a cancellation with no batch was observed -- "
-            "not chaining (cannot prove it was a different batch)"
+            "not chaining now (cannot prove it was a different batch)"
         )
+        _resume_chain_after_cancel(server_url, worker_token, finished_job_id, "")
         return
     _batch = _batch_of(finished_job_id)
     if _batch is None:
         # Unknown batch -> the pre-fix coarse guard, unchanged.
-        if _has_recent_cancellation():
+        if _has_recent_cancellation(_window):
             diag.info(
                 "[Comcon] _chain_next_job: recent cancellation observed and this "
-                "job's batch is unknown -- not chaining (conservative fallback)"
+                "job's batch is unknown -- not chaining now (conservative fallback)"
             )
+            _resume_chain_after_cancel(server_url, worker_token, finished_job_id, "")
             return
-    elif _batch_was_cancelled(_batch):
+    elif _batch_was_cancelled(_batch, _window):
         diag.info(
-            "[Comcon] _chain_next_job: batch %s was cancelled -- not chaining "
-            "(user wanted THIS batch stopped)", _batch,
+            "[Comcon] _chain_next_job: batch %s was cancelled -- not chaining now "
+            "(user wanted THIS batch stopped; asking again shortly)", _batch,
         )
+        _resume_chain_after_cancel(server_url, worker_token, finished_job_id, str(_batch))
         return
     try:
         next_job = poll_fetch_job(server_url, worker_token)
