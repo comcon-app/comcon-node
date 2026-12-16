@@ -212,7 +212,13 @@ def _embed_metadata_in_outputs(
     job_id: str,
     job_meta: dict,
 ) -> None:
-    """Embed Comcon metadata into all PNG output files — always, regardless of overrides."""
+    """Embed Comcon metadata into all PNG output files — always, regardless of overrides.
+
+    Each entry is a bare filename (in the output folder) or an output description
+    {"filename", "subfolder", "type"}: the file is output_dir/<subfolder>/<filename>.
+    Two Save nodes may write the same name into two subfolders; each file is written
+    once, and a path seen twice is written once. Only "output" files are ours to
+    change (a "temp" preview lives in ComfyUI's temp folder)."""
     # Resolve ComfyUI output directory
     try:
         from folder_paths import get_output_directory
@@ -244,10 +250,21 @@ def _embed_metadata_in_outputs(
 
     workflow_chunk_value = json.dumps(workflow_dict) if workflow_dict else None
 
-    for filename in output_filenames:
+    done: set = set()
+    for entry in output_filenames:
+        if isinstance(entry, dict):
+            if (entry.get("type") or "output") != "output":
+                continue
+            filename = str(entry.get("filename") or "")
+            subfolder = str(entry.get("subfolder") or "")
+        else:
+            filename, subfolder = str(entry or ""), ""
         if not filename.lower().endswith(".png"):
             continue
-        filepath = os.path.join(output_dir, filename)
+        filepath = os.path.normpath(os.path.join(output_dir, subfolder, filename))
+        if filepath in done:
+            continue
+        done.add(filepath)
         if not _inside(output_dir, filepath):
             diag.warning("[Comcon] PNG metadata skipped, file is outside the output folder (job %s): %r",
                          job_id, filename)

@@ -1,6 +1,11 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.98] - 2026-12-15
+### Fixed
+- After you stop one job of a run, the run's next jobs start right away again. Before, the next two jobs after a stop each waited about 3 seconds before starting.
+- When two Save nodes write files with the same name into different folders, the node now reports both. Before, the second one was left out, so chaining that Save node's image into another slot was refused.
+
 ## [2.3.97] - 2026-12-15
 ### Fixed
 - Stopping a job while it renders no longer leaves the worker idle for several seconds. The node now sees the stop at once and asks for the next job of the run 3 seconds later, as it does for any other stop.

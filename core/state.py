@@ -82,7 +82,7 @@ __all__ = [
 # Version + logger
 # ---------------------------------------------------------------------------
 
-COMCON_VERSION = "2.3.97"
+COMCON_VERSION = "2.3.98"
 
 diag = logging.getLogger("comcon_node")
 

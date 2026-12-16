@@ -297,7 +297,7 @@ def _resume_chain_after_cancel(
     def _again() -> None:
         with _recent_cancellations_lock:
             _chain_resume_pending.discard(key)
-        _chain_next_job(server_url, worker_token, finished_job_id, _resume=True)
+        _chain_next_job(server_url, worker_token, finished_job_id)
 
     diag.debug(
         "[Comcon] _chain_next_job: asking for the next job again in %.0f s "
@@ -745,7 +745,8 @@ def monitor_comfyui_ws(
 
         # Embed Comcon metadata into PNG outputs before reporting result — always
         if _job_meta and output_filenames:
-            _embed_metadata_in_outputs(output_filenames, job_id, _job_meta)
+            # One entry per output FILE (its subfolder included), not per bare name.
+            _embed_metadata_in_outputs(output_files or output_filenames, job_id, _job_meta)
 
         try:
             update_local_job(
@@ -828,7 +829,6 @@ def poll_history_for_completion(
 
 def _chain_next_job(
     server_url: str, worker_token: str, finished_job_id: Optional[str] = None,
-    _resume: bool = False,
 ) -> None:
     """Claim the next pending job immediately after the current job completes or fails.
 
@@ -839,8 +839,8 @@ def _chain_next_job(
     Guards — only claims when:
     - state.connected is True (WS live; if disconnected, poll_loop handles dispatch)
     - connection_state != DISABLED (node has valid config and is allowed to run)
-    - no cancellation for THE FINISHED JOB'S BATCH in the last RECENT_CANCEL_TTL
-      seconds.
+    - no cancellation for THE FINISHED JOB'S BATCH in the last
+      _CHAIN_RESUME_AFTER_CANCEL_S seconds (the settle time).
 
     ``finished_job_id`` is the job that just completed/failed; it names the batch
     to scope against. When it is absent, or the node never learned that job's
@@ -850,11 +850,14 @@ def _chain_next_job(
 
     A suppressed chain is not dropped. One re-ask
     is scheduled for when the cancel has been quiet for
-    _CHAIN_RESUME_AFTER_CANCEL_S (``_resume`` = that re-ask, which judges the
-    cancel against the settle time instead of the 30 s TTL). The backend holds
-    no pending row of a Stopped batch, so a Stop still stops.
+    _CHAIN_RESUME_AFTER_CANCEL_S. The backend holds no pending row of a
+    Stopped batch, so a Stop still stops.
     """
-    _window = _CHAIN_RESUME_AFTER_CANCEL_S if _resume else None
+    # Every chain judges a cancel over the same settle time as the re-ask. A job
+    # that finishes once the cancel has been quiet that long asks at once: with
+    # the 30 s TTL here, each later finish of the cancelled run (its next rows)
+    # also waited a 3 s re-ask (2.3.97 judged only the re-ask by the settle).
+    _window = _CHAIN_RESUME_AFTER_CANCEL_S
     if not state.connected:
         diag.debug("[Comcon] _chain_next_job: WS disconnected -- poll_loop handles dispatch")
         return
@@ -950,11 +953,25 @@ def _merge_new_outputs(names: list, files: list, new_names: list, new_files: lis
     """NODE-2376: add the outputs a history poll found that were not already
     captured (parallel lists, bare filename + its /view metadata). A WS
     ``executed`` event and the history fallback can both see the same file;
-    adding it twice listed it twice and embedded the metadata twice."""
+    adding it twice listed it twice and embedded the metadata twice.
+
+    A file is the same file only when its
+    (filename, subfolder, type) match -- the key ComfyUI's /view and the backend
+    use. Two Save nodes may write the same bare name into different subfolders;
+    keyed by name alone the second was dropped and never reported."""
+    seen = {_output_key(m) for m in files}
     for name, meta in zip(new_names, new_files):
-        if name not in names:
+        key = _output_key(meta)
+        if key not in seen:
+            seen.add(key)
             names.append(name)
             files.append(meta)
+
+
+def _output_key(meta) -> tuple:
+    """(filename, subfolder, type): one output file's identity."""
+    m = meta if isinstance(meta, dict) else {}
+    return (m.get("filename") or "", m.get("subfolder") or "", m.get("type") or "output")
 
 
 # NODE-2376: ONE in-flight set per process. The backend re-delivers a job it
