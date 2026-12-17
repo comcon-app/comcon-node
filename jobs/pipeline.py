@@ -79,8 +79,10 @@ _job_monitor_semaphore = threading.Semaphore(10)
 #   1. The completion handler skips poll_post_result for that id (avoids the
 #      silent "already cancelled" round-trip on the backend).
 #   2. _chain_next_job short-circuits when a cancellation has landed in the last
-#      RECENT_CANCEL_TTL seconds — the user pressed Stop and we must NOT
-#      auto-claim the next pending job.
+#      _CHAIN_RESUME_AFTER_CANCEL_S seconds (the settle time) — the user pressed
+#      Stop and we must NOT auto-claim the next pending job; it asks the backend
+#      again once the settle has passed. RECENT_CANCEL_TTL only bounds how long
+#      the registries keep an entry, it is not the chain guard's window.
 #
 # Guard (2) is scoped by batch, so a Stop on batch A does not suppress an
 # unrelated batch B on the same worker. Jobs carry a `batch_id` (the backend's
@@ -98,7 +100,7 @@ _job_monitor_semaphore = threading.Semaphore(10)
 #
 # UNSCOPABLE CANCELLATIONS (fail-safe): a cancel that arrives with no batch_id
 # (an older backend, or a job created before the column existed) cannot be
-# attributed, so it suppresses EVERYTHING for the TTL. We never narrow a guard
+# attributed, so it suppresses EVERYTHING for the settle. We never narrow a guard
 # on information we do not have.
 _recent_cancellations: dict[str, float] = {}
 # batch_id -> time.time() of the most recent cancellation seen for that batch.
@@ -109,10 +111,10 @@ _unscopable_cancel_at: Optional[float] = None
 # "which batch did the job that just finished belong to?".
 _job_batches: dict[str, str] = {}
 _recent_cancellations_lock = threading.Lock()
-_RECENT_CANCEL_TTL = 30.0  # seconds (ONE window for both registries -- one fact)
+_RECENT_CANCEL_TTL = 30.0  # seconds: how long the registries keep an entry (one fact)
 
 # Resume after a cancel: the chain guard
-# below used to give up for the whole 30 s TTL, so cancelling ONE row of a run
+# below once gave up for the whole 30 s TTL, so cancelling ONE row of a run
 # left the worker idle for 20-35 s (until the backend's backstop sweep) while
 # the run's other rows were ready. The guard still never claims in the gap right
 # after a cancel (a Stop still stops: P1 of tests/test_stop_cascade_chain.py),
@@ -125,11 +127,12 @@ _CHAIN_RESUME_AFTER_CANCEL_S = 3.0
 _chain_resume_pending: set[str] = set()
 
 # job_id -> time.time() of a cancel, kept for the JOB'S LIFETIME
-# (bounded by count, never by the 30 s chain-guard TTL). A job can wait up
+# (bounded by count, never by the 30 s registry TTL). A job can wait up
 # to comfy_ready.JOB_READY_WAIT_S before its /prompt POST; a cancel that lands
 # during that wait must still be honoured when the wait ends, long after the
 # 30 s window above has expired. Separate from _recent_cancellations on
-# purpose: that registry's TTL is load-bearing for the chain guard.
+# purpose: that registry's TTL is load-bearing for _is_cancelled (the
+# completion handler's skip of the result POST).
 _cancel_requested: dict[str, float] = {}
 _CANCEL_LEDGER_MAX = 1024
 
@@ -160,17 +163,26 @@ def _batch_of(job_id: Optional[str]) -> Optional[str]:
         return _job_batches.get(str(job_id))
 
 
-def _mark_recent_cancellation(job_id: str, batch_id: Optional[str] = None) -> None:
+def _mark_recent_cancellation(job_id: str, batch_id: Optional[str] = None) -> bool:
     """Record that this job_id was cancelled. Used by completion handler + chain skip.
+    Returns False for a repeat of a cancel already recorded (nothing changes).
 
     Writes the per-job AND the per-batch registry in ONE call -- that lockstep is
     what preserves the §4.3 safety lemma (any cancel in a batch is visible to
     every job of that batch). A cancel with no batch is recorded as UNSCOPABLE
-    and suppresses all chaining for the TTL.
+    and suppresses all chaining until the settle time has passed.
     """
     global _unscopable_cancel_at
     now = time.time()
     with _recent_cancellations_lock:
+        if str(job_id) in _cancel_requested:
+            # A repeat of a cancel this process already holds: the backend's
+            # backstop re-sends JOB_CANCEL to cover a lost NOTIFY. It carries
+            # no new stop, so it must not restart the chain guard's settle:
+            # stamping the batch NOW made a hand-over seconds later wait
+            # another re-ask. The first frame's time stands.
+            diag.debug("[Comcon] JOB_CANCEL for %s again: already recorded", job_id)
+            return False
         stale = [k for k, t in _recent_cancellations.items() if now - t > _RECENT_CANCEL_TTL]
         for k in stale:
             _recent_cancellations.pop(k, None)
@@ -193,11 +205,12 @@ def _mark_recent_cancellation(job_id: str, batch_id: Optional[str] = None) -> No
             _recent_cancelled_batches[str(_b)] = now
         else:
             _unscopable_cancel_at = now
+    return True
 
 
-def _batch_was_cancelled(batch_id: Optional[str], window: Optional[float] = None) -> bool:
-    """True if a cancellation landed for THIS batch within the TTL window (or
-    within ``window`` seconds, the re-ask settle, when given)."""
+def _batch_was_cancelled(batch_id: Optional[str], window: float) -> bool:
+    """True if a cancellation landed for THIS batch within ``window`` seconds
+    (the chain guard passes the re-ask settle)."""
     if not batch_id:
         return False
     now = time.time()
@@ -208,13 +221,12 @@ def _batch_was_cancelled(batch_id: Optional[str], window: Optional[float] = None
         if now - ts > _RECENT_CANCEL_TTL:
             _recent_cancelled_batches.pop(str(batch_id), None)
             return False
-        return window is None or now - ts <= window
+        return now - ts <= window
 
 
-def _has_unscopable_cancellation(window: Optional[float] = None) -> bool:
-    """True if a cancellation we could NOT attribute to a batch is still in the
-    TTL window (or within ``window`` seconds when given). Such a cancel
-    suppresses every chain (pre-fix behaviour)."""
+def _has_unscopable_cancellation(window: float) -> bool:
+    """True if a cancellation we could NOT attribute to a batch landed within
+    ``window`` seconds. Such a cancel suppresses every chain."""
     global _unscopable_cancel_at
     now = time.time()
     with _recent_cancellations_lock:
@@ -224,7 +236,7 @@ def _has_unscopable_cancellation(window: Optional[float] = None) -> bool:
         if now - ts > _RECENT_CANCEL_TTL:
             _unscopable_cancel_at = None
             return False
-        return window is None or now - ts <= window
+        return now - ts <= window
 
 
 def _cancel_was_requested(job_id: str) -> bool:
@@ -263,16 +275,13 @@ def _is_cancelled(job_id: str) -> bool:
         return True
 
 
-def _has_recent_cancellation(window: Optional[float] = None) -> bool:
-    """True if ANY cancellation landed within the TTL window (or within
-    ``window`` seconds when given)."""
+def _has_recent_cancellation(window: float) -> bool:
+    """True if ANY cancellation landed within ``window`` seconds."""
     now = time.time()
     with _recent_cancellations_lock:
         for k, t in list(_recent_cancellations.items()):
             if now - t > _RECENT_CANCEL_TTL:
                 _recent_cancellations.pop(k, None)
-        if window is None:
-            return bool(_recent_cancellations)
         return any(now - t <= window for t in _recent_cancellations.values())
 
 

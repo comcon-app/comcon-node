@@ -783,15 +783,17 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
         #
         # An absent/None batch_id is NOT an error: such a job simply cannot be
         # attributed. _mark_recent_cancellation records that as UNSCOPABLE and
-        # suppresses ALL chaining for the TTL.
+        # suppresses ALL chaining until the settle time has passed.
         cancel_batch_id = data.get("batch_id") or None
         diag.debug(
             "[Comcon] JOB_CANCEL received (job_id=%s, batch_id=%s)",
             cancel_job_id, cancel_batch_id,
         )
         if cancel_job_id:
-            _mark_recent_cancellation(cancel_job_id, cancel_batch_id)
-            _record_cancel_for_summary(cancel_job_id)
+            # A repeat frame (the backend's backstop re-send) changes nothing
+            # and prints no second "User cancelled" line.
+            if _mark_recent_cancellation(cancel_job_id, cancel_batch_id):
+                _record_cancel_for_summary(cancel_job_id)
 
         cancel_thread = threading.Thread(
             target=_interrupt_and_finalize,
