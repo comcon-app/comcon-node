@@ -711,6 +711,13 @@ def monitor_comfyui_ws(
     stopped_in_comfyui = interrupted.is_set() and not output_filenames and not error_msg
     if stopped_in_comfyui:
         error_msg.append("Stopped in ComfyUI")
+    if output_filenames and not error_msg:
+        # Count the images this run made (gated on the telemetry state inside).
+        try:
+            from ..core import telemetry as _telemetry  # lazy: hosts that stub core load without it
+            _telemetry.increment_generation(len(output_filenames))
+        except Exception as e:
+            diag.debug("[Comcon-Monitor] generation count failed for job %s: %s", job_id, e)
 
     # Persist result locally before attempting to send to backend
     if error_msg:
@@ -1084,6 +1091,23 @@ def _split_prompt_for_nodes(prompt: str) -> tuple[str, str]:
     return node1, node2
 
 
+def _count_execution(workflow_data, job_id) -> None:
+    """Count one accepted workflow run and the node types
+    it used. The counters (core.telemetry.increment_execution / track_nodes, gated on
+    the effective telemetry state) lost their only caller with the /comcon/run route in
+    2.3.43, so every frame since sent workflow_executions = generation_count = 0 and the
+    admin's averages (generation time, complexity, weighted by those counts) stayed 0."""
+    try:
+        from ..core import telemetry as _telemetry  # lazy: hosts that stub core load without it
+        _telemetry.increment_execution()
+        if isinstance(workflow_data, dict):
+            _telemetry.track_nodes(
+                str(n.get("class_type")) for n in workflow_data.values()
+                if isinstance(n, dict) and n.get("class_type"))
+    except Exception as e:
+        diag.debug("[Comcon] execution count failed for job %s: %s", job_id, e)
+
+
 def execute_job(job: dict, server_url: str, worker_token: str) -> None:
     """Execute a job fetched from the server: queue to ComfyUI and monitor progress.
 
@@ -1422,6 +1446,7 @@ def _execute_job_body(job: dict, server_url: str, worker_token: str) -> bool:
                                         "error_code": "no_workflow_data"}),
             )
         if prompt_id:
+            _count_execution(workflow_data, job_id)
             job_meta = {
                 "node_overrides": node_overrides,
                 "workflow_name": job.get("workflow_name", ""),

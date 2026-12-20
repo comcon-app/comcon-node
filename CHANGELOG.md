@@ -1,6 +1,10 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.100] - 2026-12-18
+### Fixed
+- Usage telemetry counts your runs again. If you share usage data, the node now reports how many workflows it ran, how many images they made and which node types they used. Since 2.3.43 these counts were always sent as 0.
+
 ## [2.3.99] - 2026-12-16
 ### Fixed
 - After you stop one job of a run, the run's next jobs no longer pause for 3 to 6 seconds now and then. The server sends a stop more than once to make sure it arrives; the node now treats a repeat as the same stop, not a new one.
