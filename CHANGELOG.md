@@ -1,6 +1,10 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.101] - 2026-12-20
+### Added
+- Join clips on your PC. The node can now join video clips that are already in ComfyUI's folders into one MP4 in your output folder, with a cut, a crossfade or a fade through black between clips, with or without sound, and report its progress. It can also save one picture of a clip, its last frame or the frame at a time, to ComfyUI's temp folder. It reads only files in the output, temp and input folders and never downloads anything. Stopping a join does not pause your runs. This adds the `av` (PyAV) package to the node's requirements.
+
 ## [2.3.100] - 2026-12-18
 ### Fixed
 - Usage telemetry counts your runs again. If you share usage data, the node now reports how many workflows it ran, how many images they made and which node types they used. Since 2.3.43 these counts were always sent as 0.

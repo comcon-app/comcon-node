@@ -1,0 +1,652 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Comcon contributors
+"""VIDEO_LAST_FRAME and VIDEO_JOIN (GUYLIST-1211 7-A, node 2.3.101).
+
+Two video jobs done with PyAV on files that already sit in
+this PC's ComfyUI output / temp / input folders. The node NEVER fetches a URL:
+the backend stages a cloud clip into ComfyUI's input folder first. Every path
+goes through power_tools.containment.resolve_media_path (fail closed). Frames
+and codes: connection/protocol.py (VIDEO_* catalog). Errors reach the backend as
+one fixed code in VIDEO_JOIN_ERROR_CODES, never a traceback.
+
+A repeated VIDEO_JOIN job_id is the SAME join: while it runs the repeat is
+ignored; after it finished OK the stored result is sent again (the file is the
+same, output_name is fixed); after a node restart it runs again and replaces the
+same output_name through a .part file, so there is never a second file.
+"""
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+from collections import OrderedDict, deque
+from fractions import Fraction
+from typing import Callable, Iterator, Optional
+
+from ..core.state import diag
+from ..power_tools.containment import ContainmentError, resolve_media_path
+
+MAX_TOTAL_S = 600.0                  # joined length cap
+MAX_CLIP_BYTES = 512 * 1024 * 1024   # per source clip
+JOIN_TIMEOUT_S = 1800.0
+LAST_FRAME_TIMEOUT_S = 60.0
+CROSSFADE_S = 0.5
+FADE_BLACK_S = 0.25                  # each side of the seam: 0.5 s through black
+SAMPLE_RATE = 44100
+# quality -> (x264 crf, preset) for the RE-ENCODE path. "original" first tries a
+# stream copy (no decode) when the clips match and the seam is a plain cut.
+_QUALITY = {"original": (18, "veryfast"), "high": (14, "medium"), "smaller": (28, "medium")}
+
+_lock = threading.Lock()
+_active: dict[str, threading.Event] = {}
+_done: "OrderedDict[str, dict]" = OrderedDict()   # finished joins: ok result or None
+_DONE_KEEP = 64
+_run_lock = threading.Lock()         # one encode at a time on this PC
+
+
+class _JoinError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def _open_clip(path):
+    import av
+    return av.open(str(path))
+
+
+def _av_errors():
+    import av
+    base = getattr(getattr(av, "error", None), "FFmpegError", None) or getattr(av, "AVError", Exception)
+    return (base, OSError, ValueError)
+
+
+def _vstart(vs) -> float:
+    return float(vs.start_time * vs.time_base) if vs.start_time is not None else 0.0
+
+
+def _resolve(entry: dict, default_type="input") -> "os.PathLike":
+    try:
+        p = resolve_media_path(str(entry.get("type") or entry.get("folder_type") or default_type),
+                               str(entry.get("subfolder") or ""), str(entry.get("filename") or ""))
+    except ContainmentError as exc:
+        diag.warning("[Comcon] video job refused: %s", exc)
+        raise _JoinError("outside_allowed")
+    if not p.is_file():
+        raise _JoinError("not_found")
+    if p.stat().st_size > MAX_CLIP_BYTES:
+        raise _JoinError("too_large")
+    return p
+
+
+def _probe(path, start_s, end_s):
+    """(fps, width, height, seconds in the trim) of one clip; decode_failed if unreadable."""
+    try:
+        with _open_clip(path) as c:
+            vs = c.streams.video[0]
+            fps = float(vs.average_rate or vs.guessed_rate or 24)
+            dur = float(vs.duration * vs.time_base) if vs.duration else (
+                (c.duration or 0) / 1_000_000.0)
+            w, h = vs.codec_context.width, vs.codec_context.height
+    except IndexError:
+        raise _JoinError("decode_failed")
+    except _av_errors() as exc:
+        diag.warning("[Comcon] video job cannot read %s: %s", path, exc)
+        raise _JoinError("decode_failed")
+    lo = max(0.0, float(start_s or 0.0))
+    hi = min(dur, float(end_s)) if end_s is not None else dur
+    return fps, w, h, max(0.0, hi - lo)
+
+
+def _clip_frames(path, start_s, end_s, fps, size, cancel, deadline) -> Iterator["numpy.ndarray"]:  # noqa: F821
+    """RGB frames of one trimmed clip at ``fps``, letterboxed into ``size``."""
+    import numpy as np
+    W, H = size
+    lo = max(0.0, float(start_s or 0.0))
+    try:
+        c = _open_clip(path)
+    except _av_errors():
+        raise _JoinError("decode_failed")
+    with c:
+        vs = c.streams.video[0]
+        base = _vstart(vs)
+        if lo > 0:
+            try:
+                c.seek(int((lo + base) / vs.time_base), stream=vs, backward=True)
+            except _av_errors():
+                pass
+        step, n, cur, last_t, src_fps = 1.0 / fps, 0, None, 0.0, float(vs.average_rate or fps)
+        try:
+            for fr in c.decode(vs):
+                if cancel.is_set():
+                    raise _JoinError("cancelled")
+                if time.monotonic() > deadline:
+                    raise _JoinError("timeout")
+                t = float(fr.pts * vs.time_base) - base - lo if fr.pts is not None else last_t + 1 / src_fps
+                if t < -1e-6:
+                    continue
+                if end_s is not None and t + lo >= float(end_s) - 1e-6:
+                    break
+                while cur is not None and (n + 0.5) * step < t:
+                    yield cur
+                    n += 1
+                cur, last_t = _letterbox(fr, W, H, np), t
+            end_t = last_t + 1 / src_fps
+            while cur is not None and (n + 0.5) * step < end_t:
+                yield cur
+                n += 1
+        except _JoinError:
+            raise
+        except _av_errors() as exc:
+            diag.warning("[Comcon] video job decode failed for %s: %s", path, exc)
+            raise _JoinError("decode_failed")
+
+
+def _letterbox(fr, W, H, np):
+    sc = min(W / fr.width, H / fr.height)
+    w, h = max(2, int(fr.width * sc) // 2 * 2), max(2, int(fr.height * sc) // 2 * 2)
+    arr = fr.reformat(width=w, height=h, format="rgb24").to_ndarray()
+    if (w, h) == (W, H):
+        return arr
+    out = np.zeros((H, W, 3), np.uint8)
+    y, x = (H - h) // 2, (W - w) // 2
+    out[y:y + h, x:x + w] = arr
+    return out
+
+
+def _clip_audio(path, start_s, end_s, seconds, skip_s, cancel):
+    """float32 (2, N) at SAMPLE_RATE for the trim, padded/cut to ``seconds``;
+    None when the clip has no audio (the caller writes silence)."""
+    import av
+    import numpy as np
+    n_want = int(round(seconds * SAMPLE_RATE))
+    with _open_clip(path) as c:
+        if not c.streams.audio:
+            return None
+        a = c.streams.audio[0]
+        rs = av.AudioResampler(format="fltp", layout="stereo", rate=SAMPLE_RATE)
+        chunks, t0 = [], None
+        lo = max(0.0, float(start_s or 0.0))
+        try:
+            for fr in c.decode(a):
+                if cancel.is_set():
+                    raise _JoinError("cancelled")
+                for o in rs.resample(fr):
+                    chunks.append(o.to_ndarray())
+                if sum(x.shape[1] for x in chunks) > (lo + seconds + 2) * SAMPLE_RATE:
+                    break
+            for o in rs.resample(None):
+                chunks.append(o.to_ndarray())
+        except _av_errors():
+            return None
+    if not chunks:
+        return None
+    data = np.concatenate(chunks, axis=1).astype(np.float32)
+    data = data[:, int(lo * SAMPLE_RATE):]
+    if data.shape[1] < n_want:
+        data = np.pad(data, ((0, 0), (0, n_want - data.shape[1])))
+    data = data[:, :n_want]
+    return data[:, int(round(skip_s * SAMPLE_RATE)):]
+
+
+def _timeline(clips, fps, size, between, skip, cancel, deadline):
+    """Yield the joined RGB frames, streaming; only the seam tail is buffered."""
+    import numpy as np
+    T = max(1, round(CROSSFADE_S * fps)) if between == "crossfade" else (
+        max(1, round(FADE_BLACK_S * fps)) if between == "fade_black" else 0)
+    tail: list = []
+    for i, cl in enumerate(clips):
+        it = _clip_frames(cl["path"], cl["start_s"], cl["end_s"], fps, size, cancel, deadline)
+        if i > 0 and skip:
+            next(it, None)
+        if i > 0 and between == "crossfade":
+            head = [f for _, f in zip(range(len(tail)), it)]
+            m = min(len(tail), len(head))
+            for j in range(m):
+                a = (j + 1) / (m + 1)
+                yield (tail[j].astype(np.float32) * (1 - a) + head[j].astype(np.float32) * a).astype(np.uint8)
+            for f in tail[m:]:
+                yield f
+        elif i > 0 and between == "fade_black":
+            for j, f in enumerate(tail):
+                yield (f.astype(np.float32) * ((len(tail) - 1 - j) / len(tail))).astype(np.uint8)
+            head = [f for _, f in zip(range(T), it)]
+            for j, f in enumerate(head):
+                yield (f.astype(np.float32) * (j / T)).astype(np.uint8)
+        buf: deque = deque()
+        keep = T if (i < len(clips) - 1 and between != "cut") else 0
+        for f in it:
+            buf.append(f)
+            if len(buf) > keep:
+                yield buf.popleft()
+        tail = list(buf)
+    # tail of the final clip is empty by construction (keep == 0)
+
+
+def _mix_audio(parts, fps, between, skip):
+    """One float32 (2, N) track following the same seams as the video."""
+    import numpy as np
+    T = int(round((CROSSFADE_S if between == "crossfade" else FADE_BLACK_S) * SAMPLE_RATE))
+    out = parts[0]
+    for p in parts[1:]:
+        if between == "crossfade":
+            m = min(T, out.shape[1], p.shape[1])
+            a = (np.arange(m, dtype=np.float32) + 1) / (m + 1)
+            blend = out[:, -m:] * (1 - a) + p[:, :m] * a
+            out = np.concatenate([out[:, :-m], blend, p[:, m:]], axis=1)
+        elif between == "fade_black":
+            m1, m2 = min(T, out.shape[1]), min(T, p.shape[1])
+            out = out.copy(); p = p.copy()
+            out[:, -m1:] *= np.linspace(1, 0, m1, dtype=np.float32)
+            p[:, :m2] *= np.linspace(0, 1, m2, dtype=np.float32)
+            out = np.concatenate([out, p], axis=1)
+        else:
+            out = np.concatenate([out, p], axis=1)
+    return out
+
+
+def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -> dict:
+    import av
+    import numpy as np
+    W, H = size
+    between, sound, quality, skip = opts
+    crf, preset = _QUALITY.get(quality, _QUALITY["original"])
+    audio = None
+    if sound == "keep":
+        parts, any_audio = [], False
+        for i, cl in enumerate(clips):
+            sec = cl["seconds"]
+            a = _clip_audio(cl["path"], cl["start_s"], cl["end_s"], sec,
+                            (1.0 / fps) if (i > 0 and skip) else 0.0, cancel)
+            any_audio = any_audio or a is not None
+            if a is None:
+                a = np.zeros((2, int(round(max(0.0, sec - ((1.0 / fps) if (i > 0 and skip) else 0.0)) * SAMPLE_RATE))), np.float32)
+            parts.append(a)
+        audio = _mix_audio(parts, fps, between, skip) if any_audio else None
+    est = max(1, int(sum(c["seconds"] for c in clips) * fps))
+    frames_out, last_pct = 0, -1
+    try:
+        out = av.open(str(out_part), "w", format="mp4")
+    except _av_errors():
+        raise _JoinError("encode_failed")
+    try:
+        rate = Fraction(fps).limit_denominator(1001)
+        vs = out.add_stream("libx264", rate=rate)
+        cc = vs.codec_context
+        cc.width, cc.height, cc.pix_fmt = W, H, "yuv420p"
+        cc.options = {"crf": str(crf), "preset": preset}
+        a_st = None
+        if audio is not None:
+            a_st = out.add_stream("aac", rate=SAMPLE_RATE)
+            a_st.codec_context.layout = "stereo"
+        tb = 1 / rate
+        for arr in _timeline(clips, fps, size, between, skip, cancel, deadline):
+            if cancel.is_set():
+                raise _JoinError("cancelled")
+            if time.monotonic() > deadline:
+                raise _JoinError("timeout")
+            try:
+                fr = av.VideoFrame.from_ndarray(arr, format="rgb24")
+                fr.pts, fr.time_base = frames_out, tb
+                for pkt in vs.encode(fr.reformat(format="yuv420p")):
+                    out.mux(pkt)
+            except _av_errors():
+                raise _JoinError("encode_failed")
+            frames_out += 1
+            pct = min(99, int(frames_out * 100 / est))
+            if pct != last_pct:
+                last_pct = pct
+                progress("join", pct)
+        try:
+            for pkt in vs.encode():
+                out.mux(pkt)
+            if a_st is not None:
+                n = audio.shape[1]
+                for s in range(0, n, 1024):
+                    blk = np.ascontiguousarray(audio[:, s:s + 1024])
+                    if blk.shape[1] < 1024:
+                        blk = np.pad(blk, ((0, 0), (0, 1024 - blk.shape[1])))
+                    af = av.AudioFrame.from_ndarray(blk, format="fltp", layout="stereo")
+                    af.sample_rate, af.pts = SAMPLE_RATE, s
+                    for pkt in a_st.encode(af):
+                        out.mux(pkt)
+                for pkt in a_st.encode():
+                    out.mux(pkt)
+        except _av_errors():
+            raise _JoinError("encode_failed")
+    finally:
+        try:
+            out.close()
+        except _av_errors():
+            pass
+    if frames_out == 0:
+        raise _JoinError("decode_failed")
+    return {"frames": frames_out}
+
+
+# --- stream copy ("Original (fastest)") ----------------------------------------
+class _NoCopy(Exception):
+    """The clips cannot be joined without re-encoding; the caller re-encodes."""
+
+
+def _sig(c):
+    cc = c.streams.video[0].codec_context
+    sig = ["v", cc.name, cc.width, cc.height, str(cc.pix_fmt),
+           str(c.streams.video[0].average_rate), str(c.streams.video[0].time_base),
+           bytes(cc.extradata or b"")]
+    if c.streams.audio:
+        ac = c.streams.audio[0].codec_context
+        sig += ["a", ac.name, ac.sample_rate, str(ac.layout.name if ac.layout else ""),
+                str(c.streams.audio[0].time_base), bytes(ac.extradata or b"")]
+    return sig
+
+
+def _copy_plan(clips):
+    """[(lo_s, hi_s|None)] per clip and whether the clips carry audio, or _NoCopy.
+    Needs: every clip the same codec, size, rate, parameter sets and audio layout;
+    a trim must start and end on a keyframe (the FE snaps trims to keyframes)."""
+    first, plan = None, []
+    for cl in clips:
+        try:
+            with _open_clip(cl["path"]) as c:
+                sig = _sig(c)
+                if first is None:
+                    first = sig
+                elif sig != first:
+                    raise _NoCopy("clips differ")
+                vs = c.streams.video[0]
+                base = _vstart(vs)
+                keys, last_end = [], 0.0
+                for pk in c.demux(vs):
+                    if pk.pts is None:
+                        continue
+                    t = float(pk.pts * vs.time_base) - base
+                    last_end = max(last_end, t + float((pk.duration or 0) * vs.time_base))
+                    if pk.is_keyframe:
+                        keys.append(t)
+        except _av_errors() as exc:
+            raise _NoCopy(str(exc))
+        tol = 0.5 / max(cl["fps"], 1)
+        s, e = cl["start_s"], cl["end_s"]
+        lo = 0.0
+        if s:
+            lo = min(keys, key=lambda k: abs(k - float(s)), default=None)
+            if lo is None or abs(lo - float(s)) > tol:
+                raise _NoCopy("trim start is not a keyframe")
+        hi = None
+        if e is not None and float(e) < last_end - tol:
+            hi = min(keys, key=lambda k: abs(k - float(e)), default=None)
+            if hi is None or abs(hi - float(e)) > tol:
+                raise _NoCopy("trim end is not a keyframe")
+        plan.append((lo, hi))
+    return plan, "a" in first
+
+
+def _copy_join(clips, plan, with_audio, out_part, cancel, deadline, progress) -> dict:
+    """Remux the clips' packets, no decode: pts/dts shifted to follow each other."""
+    import av
+    try:
+        out = av.open(str(out_part), "w", format="mp4")
+    except _av_errors():
+        raise _JoinError("encode_failed")
+    try:
+        with _open_clip(clips[0]["path"]) as c0:
+            ov = out.add_stream_from_template(c0.streams.video[0])
+            oa = out.add_stream_from_template(c0.streams.audio[0]) if with_audio else None
+        t0, done = 0.0, 0.0
+        total = sum(cl["seconds"] for cl in clips) or 1.0
+        for cl, (lo, hi) in zip(clips, plan):
+            with _open_clip(cl["path"]) as c:
+                vs = c.streams.video[0]
+                base = _vstart(vs)
+                if lo:
+                    c.seek(int((lo + base) / vs.time_base), stream=vs, backward=True)
+                streams = [vs] + ([c.streams.audio[0]] if with_audio else [])
+                dv = da = None
+                v_lo = v_hi = None
+                for pk in c.demux(*streams):
+                    if pk.pts is None or pk.dts is None:
+                        continue
+                    if cancel.is_set():
+                        raise _JoinError("cancelled")
+                    if time.monotonic() > deadline:
+                        raise _JoinError("timeout")
+                    st = pk.stream
+                    is_v = st.type == "video"
+                    t = float(pk.pts * st.time_base) - (base if is_v else 0.0)
+                    if t < lo - 1e-4 or (hi is not None and t >= hi - 1e-4):
+                        continue
+                    if is_v:
+                        if dv is None:
+                            dv = int(round(t0 / st.time_base)) - pk.dts
+                        pk.pts += dv
+                        pk.dts += dv
+                        pk.stream = ov
+                        end = t + float((pk.duration or 0) * st.time_base)
+                        v_lo = t if v_lo is None else min(v_lo, t)
+                        v_hi = end if v_hi is None else max(v_hi, end)
+                    else:
+                        if da is None:
+                            da = int(round((t0 - lo) / st.time_base))
+                        pk.pts += da
+                        pk.dts += da
+                        pk.stream = oa
+                    out.mux(pk)
+            if v_hi is None:
+                raise _JoinError("decode_failed")
+            t0 += v_hi - v_lo
+            done += cl["seconds"]
+            progress("join", min(99, int(done * 100 / total)))
+    except _av_errors():
+        raise _JoinError("encode_failed")
+    finally:
+        try:
+            out.close()
+        except _av_errors():
+            pass
+    return {"seconds": t0}
+
+
+# --- frames ---------------------------------------------------------------
+def _pick(value, allowed, default):
+    return value if value in allowed else default
+
+
+def _safe_id(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(raw))[:80] or "x"
+
+
+def _code_of(exc: BaseException) -> str:
+    if isinstance(exc, _JoinError):
+        return exc.code
+    if isinstance(exc, ImportError):
+        return "av_missing"
+    diag.exception("[Comcon] video job failed unexpectedly")
+    return "unexpected_error"
+
+
+def _send(send, payload: dict) -> None:
+    try:
+        send(payload)
+    except Exception as exc:
+        diag.debug("[Comcon] %s send failed: %s", payload.get("type"), exc)
+
+
+def _last_frame(data: dict, send: Callable[[dict], object]) -> None:
+    rid = str(data.get("request_id") or "")
+    try:
+        import av  # noqa: F401
+        path = _resolve({"type": data.get("folder_type"), "subfolder": data.get("subfolder"),
+                         "filename": data.get("filename")})
+        at = data.get("at_s")
+        at = float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+        deadline = time.monotonic() + LAST_FRAME_TIMEOUT_S
+        try:
+            with _open_clip(path) as c:
+                vs = c.streams.video[0]
+                base = _vstart(vs)
+                dur = float(vs.duration * vs.time_base) if vs.duration else (c.duration or 0) / 1e6
+                seek_to = max(0.0, (at if at is not None else dur - 2.0))
+                if seek_to > 0:
+                    try:
+                        c.seek(int((seek_to + base) / vs.time_base), stream=vs, backward=True)
+                    except _av_errors():
+                        pass
+                pick, pick_t = None, 0.0
+                for fr in c.decode(vs):
+                    if time.monotonic() > deadline:
+                        raise _JoinError("timeout")
+                    t = (float(fr.pts * vs.time_base) - base) if fr.pts is not None else pick_t
+                    if at is not None and t > at + 1e-3 and pick is not None:
+                        break
+                    pick, pick_t = fr, t
+                if pick is None:
+                    raise _JoinError("decode_failed")
+                img = pick.to_image()
+        except IndexError:
+            raise _JoinError("decode_failed")
+        except _av_errors() as exc:
+            diag.warning("[Comcon] VIDEO_LAST_FRAME cannot read %s: %s", path, exc)
+            raise _JoinError("decode_failed")
+        name = "comcon_lastframe_%s.png" % _safe_id(rid)
+        dest = resolve_media_path("temp", "", name)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        img.save(str(dest), "PNG")
+        _send(send, {"type": "VIDEO_LAST_FRAME_RESULT", "request_id": rid, "ok": True,
+                     "filename": name, "subfolder": "", "folder_type": "temp",
+                     "width": img.width, "height": img.height, "at_s": round(pick_t, 4),
+                     "error": None})
+    except BaseException as exc:  # noqa: BLE001 - always answer the request
+        _send(send, {"type": "VIDEO_LAST_FRAME_RESULT", "request_id": rid, "ok": False,
+                     "error": _code_of(exc)})
+
+
+def _run_join(data: dict, send, cancel: threading.Event) -> Optional[dict]:
+    job_id = str(data.get("job_id") or "")
+
+    def progress(step, pct):
+        _send(send, {"type": "VIDEO_JOIN_PROGRESS", "job_id": job_id, "step": step,
+                     "percent": int(max(0, min(100, pct)))})
+
+    progress("fetch", 0)
+    between = _pick(data.get("between"), ("cut", "crossfade", "fade_black"), "cut")
+    sound = _pick(data.get("sound"), ("keep", "none"), "keep")
+    quality = _pick(data.get("quality"), tuple(_QUALITY), "original")
+    skip = bool(data.get("skip_repeated_frame"))
+    name = str(data.get("output_name") or "")
+    if not name.lower().endswith(".mp4"):
+        name += ".mp4"
+    out_final = resolve_media_path("output", "", name)  # ContainmentError -> outside_allowed
+    raw = data.get("clips")
+    if not isinstance(raw, list) or not raw:
+        raise _JoinError("not_found")
+    clips = []
+    for e in raw:
+        if not isinstance(e, dict):
+            raise _JoinError("not_found")
+        path = _resolve(e)
+        s, en = e.get("start_s"), e.get("end_s")
+        fps, w, h, sec = _probe(path, s, en)
+        if cancel.is_set():
+            raise _JoinError("cancelled")
+        clips.append({"path": path, "start_s": s, "end_s": en, "fps": fps, "w": w, "h": h, "seconds": sec})
+    if sum(c["seconds"] for c in clips) > MAX_TOTAL_S:
+        raise _JoinError("too_long")
+    fps = clips[0]["fps"] if 1 <= clips[0]["fps"] <= 120 else 24.0
+    size = (max(2, clips[0]["w"] // 2 * 2), max(2, clips[0]["h"] // 2 * 2))
+    part = out_final.with_name(out_final.name + ".part")
+    deadline = time.monotonic() + JOIN_TIMEOUT_S
+    while not _run_lock.acquire(timeout=2.0):  # another join is encoding: wait, stoppable
+        if cancel.is_set():
+            raise _JoinError("cancelled")
+        progress("fetch", 0)
+    try:
+        try:
+            info = None
+            if quality == "original" and between == "cut" and not skip:
+                try:
+                    plan, has_a = _copy_plan(clips)
+                    info = _copy_join(clips, plan, has_a and sound == "keep", part,
+                                      cancel, deadline, progress)
+                except _NoCopy as why:
+                    diag.debug("[Comcon] join %s re-encodes: %s", job_id, why)
+            if info is None:
+                info = _encode_join(clips, fps, size, (between, sound, quality, skip), part,
+                                    cancel, deadline, progress)
+            if cancel.is_set():
+                raise _JoinError("cancelled")
+            progress("save", 99)
+            os.replace(part, out_final)
+        except BaseException:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            raise
+    finally:
+        _run_lock.release()
+    progress("save", 100)
+    secs = info["seconds"] if "seconds" in info else info["frames"] / fps
+    return {"type": "VIDEO_JOIN_RESULT", "job_id": job_id, "ok": True, "filename": out_final.name,
+            "subfolder": "", "folder_type": "output", "duration_s": round(secs, 3),
+            "width": size[0], "height": size[1], "fps": round(fps, 3),
+            "size_bytes": out_final.stat().st_size, "error": None}
+
+
+def _join_thread(data: dict, send, cancel: threading.Event) -> None:
+    job_id = str(data.get("job_id") or "")
+    ok = None
+    try:
+        ok = _run_join(data, send, cancel)
+        result = ok
+    except ContainmentError:
+        result = {"type": "VIDEO_JOIN_RESULT", "job_id": job_id, "ok": False, "error": "outside_allowed"}
+    except BaseException as exc:  # noqa: BLE001 - always answer the job
+        result = {"type": "VIDEO_JOIN_RESULT", "job_id": job_id, "ok": False, "error": _code_of(exc)}
+    with _lock:
+        _active.pop(job_id, None)
+        _done[job_id] = ok
+        while len(_done) > _DONE_KEEP:
+            _done.popitem(last=False)
+    _send(send, result)
+
+
+def start_last_frame(data: dict, send) -> None:
+    rid = _safe_id(data.get("request_id") or "")
+    threading.Thread(target=_last_frame, args=(data, send), daemon=True,
+                     name="comcon-video-lf-%s" % rid[:8]).start()
+
+
+def start_join(data: dict, send) -> None:
+    job_id = str(data.get("job_id") or "")
+    if not job_id:
+        diag.warning("[Comcon] VIDEO_JOIN without job_id ignored")
+        return
+    with _lock:
+        if job_id in _active:
+            return  # the same join is already running
+        prev = _done.get(job_id)
+        if prev is not None:
+            try:
+                same = resolve_media_path("output", "", prev["filename"]).is_file()
+            except ContainmentError:
+                same = False
+            if same:
+                _send(send, prev)  # finished earlier: same file, same answer
+                return
+        ev = threading.Event()
+        _active[job_id] = ev
+    threading.Thread(target=_join_thread, args=(data, send, ev), daemon=True,
+                     name="comcon-video-join-%s" % _safe_id(job_id)[:8]).start()
+
+
+def cancel_join(job_id: str) -> bool:
+    """True when job_id is a join (running or recently finished): the caller then
+    skips the render cancel path, so a join stop never pauses chaining."""
+    with _lock:
+        ev = _active.get(job_id)
+        if ev is not None:
+            ev.set()
+            return True
+        return job_id in _done

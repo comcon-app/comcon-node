@@ -39,6 +39,9 @@ NODE_TO_BACKEND = {
     "WORKER_STOP_RESULT": {"backend": "read"},
     "IMAGE_DELETE_RESULT": {"backend": "read"},
     "INVENTORY_REFRESH_RESULT": {"backend": "read"},
+    "VIDEO_LAST_FRAME_RESULT": {"backend": "read"},
+    "VIDEO_JOIN_PROGRESS": {"backend": "read"},
+    "VIDEO_JOIN_RESULT": {"backend": "read"},
     "LLM_CANCEL_ACK": {"backend": "read"},
     "WORKER_SETTINGS_RESULT": {"backend": "read"},   # login entry state
     "POWERTOOL_ACK": {
@@ -70,6 +73,8 @@ BACKEND_TO_NODE = {
     "JOB_AVAILABLE": {"node": "handled"},
     "JOB_CANCEL": {"node": "handled"},
     "IMAGE_DELETE": {"node": "handled"},
+    "VIDEO_LAST_FRAME": {"node": "handled"},
+    "VIDEO_JOIN": {"node": "handled"},
     "WORKER_STOP": {"node": "handled"},
     "FORCE_LOGOUT": {"node": "handled"},
     "USER_SWITCHED": {"node": "handled"},
@@ -196,6 +201,89 @@ IMAGE_DELETE_ERROR_CODES = frozenset({
 })
 IMAGE_DELETE_PERMANENT_ERROR_CODES = frozenset({
     "path_outside_output_dir", "not_a_regular_file", "identity_mismatch",
+})
+
+# --- VIDEO_LAST_FRAME / VIDEO_JOIN (GUYLIST-1211 7-A, node 2.3.101) -----------
+# Two video jobs the node does with PyAV, on files already in
+# this PC's ComfyUI folders. The node NEVER fetches a URL: a cloud clip is staged
+# into ComfyUI's input folder by the backend first. The flat frames name the
+# file's folder "folder_type" (output|temp|input) because a top-level "type" is
+# the message type; the clips[] entries of VIDEO_JOIN are nested, so they keep
+# "type".
+VIDEO_FOLDER_TYPES = ("output", "temp", "input")
+VIDEO_BETWEEN = ("cut", "crossfade", "fade_black")
+VIDEO_SOUND = ("keep", "none")
+VIDEO_QUALITY = ("original", "high", "smaller")
+VIDEO_JOIN_STEPS = ("fetch", "join", "save")
+
+# VIDEO_LAST_FRAME (backend -> node): one PNG of a clip, written to temp.
+# at_s absent/None = the last frame; else the frame at that time (a trim end).
+VIDEO_LAST_FRAME_FIELDS = {
+    "type": {"type": "str", "required": True},
+    "request_id": {"type": "str", "required": True},
+    "filename": {"type": "str", "required": True},
+    "subfolder": {"type": "str", "required": True},
+    "folder_type": {"type": "str", "required": True},
+    "at_s": {"type": "float|None", "required": False},
+}
+# VIDEO_LAST_FRAME_RESULT (node -> backend). On failure only request_id, ok
+# false and error are meaningful.
+VIDEO_LAST_FRAME_RESULT_FIELDS = {
+    "type": {"type": "str", "required": True},
+    "request_id": {"type": "str", "required": True},
+    "ok": {"type": "bool", "required": True},
+    "filename": {"type": "str", "required": False},
+    "subfolder": {"type": "str", "required": False},
+    "folder_type": {"type": "str", "required": False},
+    "width": {"type": "int", "required": False},
+    "height": {"type": "int", "required": False},
+    "at_s": {"type": "float", "required": False},
+    "error": {"type": "str|None", "required": True},
+}
+# VIDEO_JOIN (backend -> node). A repeated job_id is the SAME join (a restart or
+# a re-send after reconnect: same output_name, never a second file). Cancel is
+# the existing JOB_CANCEL frame with this job_id and batch_id null.
+VIDEO_JOIN_FIELDS = {
+    "type": {"type": "str", "required": True},
+    "job_id": {"type": "str", "required": True},
+    "clips": {"type": "list[dict]", "required": True},
+    "between": {"type": "str", "required": True},
+    "sound": {"type": "str", "required": True},
+    "quality": {"type": "str", "required": True},
+    "skip_repeated_frame": {"type": "bool", "required": True},
+    "output_name": {"type": "str", "required": True},
+}
+VIDEO_JOIN_CLIP_FIELDS = {
+    "filename": {"type": "str", "required": True},
+    "subfolder": {"type": "str", "required": True},
+    "type": {"type": "str", "required": True},
+    "start_s": {"type": "float|None", "required": True},
+    "end_s": {"type": "float|None", "required": True},
+}
+VIDEO_JOIN_PROGRESS_FIELDS = {
+    "type": {"type": "str", "required": True},
+    "job_id": {"type": "str", "required": True},
+    "step": {"type": "str", "required": True},
+    "percent": {"type": "int", "required": True},
+}
+VIDEO_JOIN_RESULT_FIELDS = {
+    "type": {"type": "str", "required": True},
+    "job_id": {"type": "str", "required": True},
+    "ok": {"type": "bool", "required": True},
+    "filename": {"type": "str", "required": False},
+    "subfolder": {"type": "str", "required": False},
+    "folder_type": {"type": "str", "required": False},
+    "duration_s": {"type": "float", "required": False},
+    "width": {"type": "int", "required": False},
+    "height": {"type": "int", "required": False},
+    "fps": {"type": "float", "required": False},
+    "size_bytes": {"type": "int", "required": False},
+    "error": {"type": "str|None", "required": True},
+}
+# The fixed codes in a failed VIDEO_LAST_FRAME_RESULT / VIDEO_JOIN_RESULT "error".
+VIDEO_JOIN_ERROR_CODES = frozenset({
+    "not_found", "outside_allowed", "decode_failed", "too_long", "too_large",
+    "timeout", "cancelled", "av_missing", "encode_failed", "unexpected_error",
 })
 
 # --- close codes the backend uses on the control WS -------------------------

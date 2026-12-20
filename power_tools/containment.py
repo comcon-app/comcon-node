@@ -116,6 +116,48 @@ def installed_model_path(model_type: str, filename: str) -> Optional[Path]:
     return Path(found) if found else None
 
 
+#: ComfyUI folder kinds a VIDEO_LAST_FRAME / VIDEO_JOIN frame may name.
+MEDIA_FOLDER_TYPES = ("output", "temp", "input")
+
+
+def resolve_media_path(folder_type: str, subfolder: str, filename: str) -> Path:
+    """Absolute path of ``subfolder/filename`` inside ComfyUI's output, temp or
+    input folder (fail closed, same proof as resolve_model_write_path).
+
+    Raises ContainmentError for: a folder_type other than output|temp|input; a
+    filename that is empty, absolute, holds a path separator or a parent
+    reference; an absolute subfolder or one with a parent reference; and any
+    resolved path (symlinks followed) that is not a strict descendant of the
+    folder root. The file need not exist.
+    """
+    if folder_type not in MEDIA_FOLDER_TYPES:
+        raise ContainmentError("unknown folder_type: %r" % (folder_type,))
+    if not isinstance(filename, str) or not filename:
+        raise ContainmentError("filename must be a non-empty string")
+    if (os.path.isabs(filename) or "/" in filename or "\\" in filename
+            or ".." in Path(filename).parts):
+        raise ContainmentError("filename must be a bare file name: %r" % (filename,))
+    if not isinstance(subfolder, str):
+        raise ContainmentError("subfolder must be a string")
+    sub = subfolder.replace("\\", "/")
+    if os.path.isabs(sub) or sub.startswith("/") or ".." in Path(sub).parts:
+        raise ContainmentError("subfolder must stay inside the folder: %r" % (subfolder,))
+    try:
+        import folder_paths
+        getter = {"output": folder_paths.get_output_directory,
+                  "temp": folder_paths.get_temp_directory,
+                  "input": folder_paths.get_input_directory}[folder_type]
+        root = Path(getter()).resolve()
+    except Exception as exc:
+        raise ContainmentError("cannot resolve the %s folder: %s" % (folder_type, exc))
+    candidate = (root / sub / filename).resolve()
+    if candidate == root or root not in candidate.parents:
+        raise ContainmentError(
+            "resolved path %s escapes the %s folder %s" % (candidate, folder_type, root)
+        )
+    return candidate
+
+
 if __name__ == "__main__":
     # No pytest harness for comcon-node: this self-test proves the resolver fails
     # closed. A fake folder_paths module gives the resolver a real on-disk zone

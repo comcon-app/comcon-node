@@ -53,6 +53,7 @@ from .llm_door import (
 from .protocol import LLM_CANCEL_OUTCOMES, POWERTOOL_INSTALL_UNSUPPORTED
 from ..jobs.pipeline import execute_job, _mark_recent_cancellation
 from ..jobs.fetch import poll_fetch_job
+from ..jobs import video_join
 
 
 __all__ = ["_handle_message"]
@@ -774,6 +775,11 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
         # are demoted to DEBUG; a debounced INFO summary fires ~150ms after
         # the first cancel, with the count of jobs cancelled in that burst.
         cancel_job_id = str(data.get("job_id", ""))
+        # A join's stop carries batch_id null and is not a ComfyUI prompt: stop
+        # the join and leave the chain guard and the interrupt alone.
+        if cancel_job_id and video_join.cancel_join(cancel_job_id):
+            diag.debug("[Comcon] JOB_CANCEL for join %s", cancel_job_id)
+            return
         # The frame carries the cancelled job's
         # DISPATCH-INTENT id (backend jobs.batch_id) so the chain guard can be
         # scoped to the batch the user actually stopped, instead of suppressing
@@ -802,6 +808,12 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
             name=f"comcon-cancel-{cancel_job_id[:8]}",
         )
         cancel_thread.start()
+
+    elif msg_type == "VIDEO_LAST_FRAME":
+        video_join.start_last_frame(data, lambda p: ws_send(p))
+
+    elif msg_type == "VIDEO_JOIN":
+        video_join.start_join(data, lambda p: ws_send(p))
 
     elif msg_type == "IMAGE_DELETE":
         # QG-2: Backend dispatched DELETE /api/images/{id}. Call send2trash on
