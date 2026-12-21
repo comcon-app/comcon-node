@@ -155,39 +155,120 @@ def _letterbox(fr, W, H, np):
     return out
 
 
-def _clip_audio(path, start_s, end_s, seconds, skip_s, cancel):
-    """float32 (2, N) at SAMPLE_RATE for the trim, padded/cut to ``seconds``;
-    None when the clip has no audio (the caller writes silence)."""
-    import av
+_AUDIO_CHUNK = 1 << 16               # samples per streamed audio block (about 1.5 s)
+
+
+def _has_audio(path) -> bool:
+    try:
+        with _open_clip(path) as c:
+            return bool(c.streams.audio)
+    except _av_errors():
+        return False
+
+
+def _zeros(n):
     import numpy as np
+    for s in range(0, n, _AUDIO_CHUNK):
+        yield np.zeros((2, min(_AUDIO_CHUNK, n - s)), np.float32)
+
+
+def _clip_audio_iter(path, start_s, end_s, seconds, skip_s, cancel, deadline) -> Iterator["numpy.ndarray"]:  # noqa: F821
+    """Yield float32 (2, n) blocks at SAMPLE_RATE: the trim of one clip, cut or
+    padded with silence to ``seconds``, minus its first ``skip_s``. Streams the
+    decode, so only one block is in RAM; cancel and the deadline are checked
+    for every decoded frame. A clip with no audio, or a decode that dies part
+    way, becomes silence for the rest."""
+    import av
     n_want = int(round(seconds * SAMPLE_RATE))
-    with _open_clip(path) as c:
-        if not c.streams.audio:
-            return None
-        a = c.streams.audio[0]
-        rs = av.AudioResampler(format="fltp", layout="stereo", rate=SAMPLE_RATE)
-        chunks, t0 = [], None
-        lo = max(0.0, float(start_s or 0.0))
-        try:
-            for fr in c.decode(a):
-                if cancel.is_set():
-                    raise _JoinError("cancelled")
-                for o in rs.resample(fr):
-                    chunks.append(o.to_ndarray())
-                if sum(x.shape[1] for x in chunks) > (lo + seconds + 2) * SAMPLE_RATE:
+    first = int(round(skip_s * SAMPLE_RATE))
+    lo = int(max(0.0, float(start_s or 0.0)) * SAMPLE_RATE)
+    w0, w1 = lo + first, lo + n_want         # window of the decoded stream to keep
+    sent, pos = 0, 0
+    todo = max(0, n_want - first)
+
+    def window(arr):
+        nonlocal pos
+        a0, pos = pos, pos + arr.shape[1]
+        i, j = max(w0, a0) - a0, min(w1, pos) - a0
+        return arr[:, i:j] if j > i else None
+
+    def check():
+        if cancel.is_set():
+            raise _JoinError("cancelled")
+        if time.monotonic() > deadline:
+            raise _JoinError("timeout")
+
+    try:
+        with _open_clip(path) as c:
+            if c.streams.audio:
+                st = c.streams.audio[0]
+                rs = av.AudioResampler(format="fltp", layout="stereo", rate=SAMPLE_RATE)
+                for fr in c.decode(st):
+                    check()
+                    for o in rs.resample(fr):
+                        blk = window(o.to_ndarray())
+                        if blk is not None:
+                            sent += blk.shape[1]
+                            yield blk.astype("float32", copy=False)
+                    if pos >= w1:
+                        break
+                if pos < w1:
+                    for o in rs.resample(None):
+                        blk = window(o.to_ndarray())
+                        if blk is not None:
+                            sent += blk.shape[1]
+                            yield blk.astype("float32", copy=False)
+    except _av_errors():
+        pass
+    check()
+    yield from _zeros(max(0, todo - sent))
+
+
+def _audio_blocks(clips, fps, between, skip, cancel, deadline) -> Iterator["numpy.ndarray"]:  # noqa: F821
+    """The joined audio as blocks, following the same seams as the video. Only
+    the last seam-length of samples is held back, never the whole track."""
+    import numpy as np
+    T = int(round((CROSSFADE_S if between == "crossfade" else FADE_BLACK_S) * SAMPLE_RATE))
+    hold = np.zeros((2, 0), np.float32)
+    last = len(clips) - 1
+    for i, cl in enumerate(clips):
+        skip_s = (1.0 / fps) if (i > 0 and skip) else 0.0
+        it = _clip_audio_iter(cl["path"], cl["start_s"], cl["end_s"], cl["seconds"], skip_s, cancel, deadline)
+        keep = T if (i < last and between != "cut") else 0
+        buf = np.zeros((2, 0), np.float32)
+        if i > 0 and between in ("crossfade", "fade_black"):
+            head = np.zeros((2, 0), np.float32)
+            for blk in it:                    # the first seam-length of this clip
+                head = np.concatenate([head, blk], axis=1)
+                if head.shape[1] >= T:
                     break
-            for o in rs.resample(None):
-                chunks.append(o.to_ndarray())
-        except _av_errors():
-            return None
-    if not chunks:
-        return None
-    data = np.concatenate(chunks, axis=1).astype(np.float32)
-    data = data[:, int(lo * SAMPLE_RATE):]
-    if data.shape[1] < n_want:
-        data = np.pad(data, ((0, 0), (0, n_want - data.shape[1])))
-    data = data[:, :n_want]
-    return data[:, int(round(skip_s * SAMPLE_RATE)):]
+            if between == "crossfade":
+                m = min(hold.shape[1], head.shape[1])
+                if hold.shape[1] > m:
+                    yield hold[:, :hold.shape[1] - m]
+                a = (np.arange(m, dtype=np.float32) + 1) / (m + 1)
+                buf = np.concatenate([hold[:, hold.shape[1] - m:] * (1 - a) + head[:, :m] * a, head[:, m:]], axis=1)
+            else:
+                m1, m2 = hold.shape[1], min(T, head.shape[1])
+                if m1:
+                    yield hold * np.linspace(1, 0, m1, dtype=np.float32)
+                head = head.copy()
+                head[:, :m2] *= np.linspace(0, 1, m2, dtype=np.float32)
+                buf = head
+        else:
+            if hold.shape[1]:
+                yield hold
+        for blk in it:
+            buf = np.concatenate([buf, blk], axis=1) if buf.shape[1] else blk
+            if buf.shape[1] > keep:
+                yield buf[:, :buf.shape[1] - keep]
+                buf = buf[:, buf.shape[1] - keep:]
+        if buf.shape[1] > keep:
+            yield buf[:, :buf.shape[1] - keep]
+            buf = buf[:, buf.shape[1] - keep:]
+        hold = buf
+    if hold.shape[1]:
+        yield hold
 
 
 def _timeline(clips, fps, size, between, skip, cancel, deadline):
@@ -224,26 +305,36 @@ def _timeline(clips, fps, size, between, skip, cancel, deadline):
     # tail of the final clip is empty by construction (keep == 0)
 
 
-def _mix_audio(parts, fps, between, skip):
-    """One float32 (2, N) track following the same seams as the video."""
+def _encode_audio(out, a_st, blocks, cancel, deadline) -> None:
+    """Feed the streamed blocks to the AAC encoder in 1024-sample frames; the
+    last frame is padded with silence. Cancel and the deadline are checked
+    per block."""
+    import av
     import numpy as np
-    T = int(round((CROSSFADE_S if between == "crossfade" else FADE_BLACK_S) * SAMPLE_RATE))
-    out = parts[0]
-    for p in parts[1:]:
-        if between == "crossfade":
-            m = min(T, out.shape[1], p.shape[1])
-            a = (np.arange(m, dtype=np.float32) + 1) / (m + 1)
-            blend = out[:, -m:] * (1 - a) + p[:, :m] * a
-            out = np.concatenate([out[:, :-m], blend, p[:, m:]], axis=1)
-        elif between == "fade_black":
-            m1, m2 = min(T, out.shape[1]), min(T, p.shape[1])
-            out = out.copy(); p = p.copy()
-            out[:, -m1:] *= np.linspace(1, 0, m1, dtype=np.float32)
-            p[:, :m2] *= np.linspace(0, 1, m2, dtype=np.float32)
-            out = np.concatenate([out, p], axis=1)
-        else:
-            out = np.concatenate([out, p], axis=1)
-    return out
+    pend, pts = np.zeros((2, 0), np.float32), 0
+
+    def push(blk):
+        nonlocal pts
+        af = av.AudioFrame.from_ndarray(np.ascontiguousarray(blk), format="fltp", layout="stereo")
+        af.sample_rate, af.pts = SAMPLE_RATE, pts
+        pts += 1024
+        for pkt in a_st.encode(af):
+            out.mux(pkt)
+
+    for blk in blocks:
+        if cancel.is_set():
+            raise _JoinError("cancelled")
+        if time.monotonic() > deadline:
+            raise _JoinError("timeout")
+        pend = np.concatenate([pend, blk], axis=1) if pend.shape[1] else blk
+        n = pend.shape[1] // 1024 * 1024
+        for s0 in range(0, n, 1024):
+            push(pend[:, s0:s0 + 1024])
+        pend = pend[:, n:].copy()
+    if pend.shape[1]:
+        push(np.pad(pend, ((0, 0), (0, 1024 - pend.shape[1]))))
+    for pkt in a_st.encode():
+        out.mux(pkt)
 
 
 def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -> dict:
@@ -252,18 +343,7 @@ def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -
     W, H = size
     between, sound, quality, skip = opts
     crf, preset = _QUALITY.get(quality, _QUALITY["original"])
-    audio = None
-    if sound == "keep":
-        parts, any_audio = [], False
-        for i, cl in enumerate(clips):
-            sec = cl["seconds"]
-            a = _clip_audio(cl["path"], cl["start_s"], cl["end_s"], sec,
-                            (1.0 / fps) if (i > 0 and skip) else 0.0, cancel)
-            any_audio = any_audio or a is not None
-            if a is None:
-                a = np.zeros((2, int(round(max(0.0, sec - ((1.0 / fps) if (i > 0 and skip) else 0.0)) * SAMPLE_RATE))), np.float32)
-            parts.append(a)
-        audio = _mix_audio(parts, fps, between, skip) if any_audio else None
+    has_audio = sound == "keep" and any(_has_audio(c["path"]) for c in clips)
     est = max(1, int(sum(c["seconds"] for c in clips) * fps))
     frames_out, last_pct = 0, -1
     try:
@@ -277,7 +357,7 @@ def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -
         cc.width, cc.height, cc.pix_fmt = W, H, "yuv420p"
         cc.options = {"crf": str(crf), "preset": preset}
         a_st = None
-        if audio is not None:
+        if has_audio:
             a_st = out.add_stream("aac", rate=SAMPLE_RATE)
             a_st.codec_context.layout = "stereo"
         tb = 1 / rate
@@ -302,17 +382,8 @@ def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -
             for pkt in vs.encode():
                 out.mux(pkt)
             if a_st is not None:
-                n = audio.shape[1]
-                for s in range(0, n, 1024):
-                    blk = np.ascontiguousarray(audio[:, s:s + 1024])
-                    if blk.shape[1] < 1024:
-                        blk = np.pad(blk, ((0, 0), (0, 1024 - blk.shape[1])))
-                    af = av.AudioFrame.from_ndarray(blk, format="fltp", layout="stereo")
-                    af.sample_rate, af.pts = SAMPLE_RATE, s
-                    for pkt in a_st.encode(af):
-                        out.mux(pkt)
-                for pkt in a_st.encode():
-                    out.mux(pkt)
+                _encode_audio(out, a_st, _audio_blocks(clips, fps, between, skip, cancel, deadline),
+                              cancel, deadline)
         except _av_errors():
             raise _JoinError("encode_failed")
     finally:
