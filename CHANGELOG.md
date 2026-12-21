@@ -1,6 +1,15 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.103] - 2026-12-21
+### Security
+- The ComfyUI tab's editor sync calls now need a secret that only the node's own script in the tab gets (a new `/comcon/sync-token` route, same page checks, no sign-in and no step for you). A program that only copies the page's headers can no longer push a workflow to Comcon, read a queued one or claim an editor command. The workflow push also checks the size and kind of what it receives. A tab that is still running an older script across this update is not counted as an open tab, so the dashboard opens a fresh one that loads the new script. SECURITY.md now lists every route that works without a pairing session (14, not 6).
+- Windows only: if recording an in-place ComfyUI restart fails, the node now logs a warning instead of staying silent.
+### Fixed
+- A worker whose GPU name ComfyUI reports with a memory-allocator suffix other than `cudaMallocAsync` (for example "RTX 5060 Ti : native") is now named "Ubuntu - RTX 5060 Ti" with nothing added, also when you clear its custom name.
+### Changed
+- Package metadata: an OS classifier was added.
+
 ## [2.3.102] - 2026-12-20
 ### Fixed
 - Joining clips with sound no longer holds the whole sound track in memory. Before, a long join (up to 10 minutes) used about 210 MB of RAM just for the sound. The node now decodes and encodes the sound in small pieces, so the memory use stays small however long the join is, and stopping a join or hitting its time limit now takes effect while the sound is being written, too.

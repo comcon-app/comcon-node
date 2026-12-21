@@ -45,6 +45,7 @@ import {
     refreshComconStamp, settleComconTab,
 } from "./comcon_tab.js";
 import { apiWorkflowToGraph, unwrapApiWorkflow } from "./comcon_api_graph.js";
+import { syncBeaconUrl, syncFetch } from "./comcon_sync_token.js";
 
 const PUSH_ENDPOINT    = "/comcon/workflow-push";
 
@@ -69,7 +70,7 @@ const PNG_QUALITY           = 0.7;
 // This file's own version, sent on every pull so the
 // node (and the editor) can tell which comcon_sync.js the tab runs. Pinned
 // equal to core/state.py COMCON_VERSION by tests/test_web_version_pin.py.
-const COMCON_WEB_VERSION = "2.3.102";
+const COMCON_WEB_VERSION = "2.3.103";
 let _embedModeActive = false;
 // In embedded mode, suppress all workflow pushes until we receive the first
 // LOAD_WORKFLOW command. Without this, ComfyUI's auto-loaded startup workflow
@@ -182,7 +183,7 @@ function _onPageHide(e) {
     if (cmdId === null || cmdId === undefined) return;
     try {
         const body = JSON.stringify({ cmd_id: cmdId, page_id: _pageId, release: true });
-        navigator.sendBeacon("/comcon/command-claim", new Blob([body], { type: "application/json" }));
+        navigator.sendBeacon(syncBeaconUrl("/comcon/command-claim"), new Blob([body], { type: "application/json" }));
     } catch (_) { /* best effort; the node's 75 s silent hand-over is the backstop */ }
 }
 /** pageshow from the back/forward cache: this page lives on - withdraw the
@@ -213,7 +214,7 @@ async function _sendCommandAck(entry) {
     if (_ackInFlight === entry.cmd_id) return false;
     _ackInFlight = entry.cmd_id;
     try {
-        const r = await fetch('/comcon/command-ack', {
+        const r = await syncFetch('/comcon/command-ack', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ cmd_id: entry.cmd_id, ...(entry.extra || {}) }),
@@ -233,7 +234,7 @@ async function _sendCommandAck(entry) {
  *  claim step (run it); any other failure = skip this poll (retry). */
 async function _claimCommand(cmdId) {
     try {
-        const r = await fetch('/comcon/command-claim', {
+        const r = await syncFetch('/comcon/command-claim', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ cmd_id: cmdId, page_id: _pageId }),
@@ -329,7 +330,7 @@ async function closeComconManagedTab(reason = "render-complete") {
 async function _postPush(payload) {
     try {
         const headers = { "Content-Type": "application/json" };
-        const response = await fetch(PUSH_ENDPOINT, {
+        const response = await syncFetch(PUSH_ENDPOINT, {
             method: "POST",
             headers,
             body: JSON.stringify(payload),
@@ -1457,7 +1458,7 @@ function _stripSavedViewportForEditorLoad(graphData) {
  */
 async function checkPendingCommand() {
     try {
-        const resp = await fetch('/comcon/pending-command?page=' + encodeURIComponent(_pageId));
+        const resp = await syncFetch('/comcon/pending-command?page=' + encodeURIComponent(_pageId));
         const cmd = await resp.json();
         if (!cmd || typeof cmd !== "object") return;
         // A different node process -> its ids restart.
@@ -2376,7 +2377,7 @@ app.registerExtension({
 
             // Signal to the Python node that comcon_sync.js has initialized
             comconLog.diag("Calling sync-ready...");
-            fetch('/comcon/sync-ready')
+            syncFetch('/comcon/sync-ready')
               .then(r => { comconLog.diag("sync-ready response:", r.status); if (!r.ok) comconLog.diag('sync-ready signal failed:', r.status); })
               .catch(err => { comconLog.diag('sync-ready fetch error:', err); });
         }, 1500);
@@ -2478,7 +2479,7 @@ app.registerExtension({
                 // starting a new one, so overlapping polls can't pile up.
                 if (_pollAbortController) _pollAbortController.abort();
                 _pollAbortController = new AbortController();
-                const resp = await fetch(PULL_ENDPOINT, {
+                const resp = await syncFetch(PULL_ENDPOINT, {
                     headers: pullHeaders,
                     signal: _pollAbortController.signal,
                 });

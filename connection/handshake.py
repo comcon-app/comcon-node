@@ -148,7 +148,8 @@ def detect_gpu(comfyui_url: str, max_attempts: int = 5, delay: float = 2.0) -> s
                         return "Apple Silicon"
                 else:
                     _g = _re.sub(r"^cuda:\d+\s*", "", _raw)
-                    _g = _re.sub(r"\s*:\s*cudaMallocAsync$", "", _g)
+                    # torch allocator decoration: " : cudaMallocAsync", " : native", ...
+                    _g = _re.sub(r"\s*:\s*[A-Za-z][A-Za-z0-9_]*\s*$", "", _g)
                     for _sfx in [" (Device: 0)", " (device 0)"]:
                         _g = _g.replace(_sfx, "")
                     _g = _re.sub(r"^NVIDIA\s+GeForce\s+", "", _g)

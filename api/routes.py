@@ -631,6 +631,42 @@ def _clear_stale_persisted_credentials() -> None:
         diag.warning("[Comcon] Path 3 stale-credential clear failed (non-fatal): %s", exc)
 
 
+# workflow-push shape and size limits (2.3.103). The caller is the node's own tab script, but the route has no sign-in
+# session, so its input is checked like any untrusted body: types, sizes, nothing else is stored or forwarded.
+_PUSH_MAX_BODY_BYTES = 64 * 1024 * 1024
+_PUSH_MAX_STR = 48 * 1024 * 1024
+_PUSH_ID_MAX = 256
+_PUSH_STR_FIELDS = ("png_base64", "png_data_url")
+_PUSH_ID_FIELDS = ("workflow_id", "freshness_hash")
+_PUSH_NUM_FIELDS = ("canvas_width", "canvas_height", "ds_scale", "ds_offset_x", "ds_offset_y",
+                    "capture_factor", "capture_factor_asked")
+
+
+def _validate_push(data) -> str:
+    """"" when `data` (the parsed workflow-push body) is acceptable, else the reason. Missing or null fields are fine
+    (older script builds omit some); a present field of the wrong type or size is not."""
+    if not isinstance(data, dict):
+        return "body is not an object"
+    wf = data.get("workflow_json")
+    if wf is not None and not isinstance(wf, (str, dict, list)):
+        return "workflow_json has the wrong type"
+    if isinstance(wf, str) and len(wf) > _PUSH_MAX_STR:
+        return "workflow_json is too large"
+    for k in _PUSH_STR_FIELDS:
+        v = data.get(k)
+        if v is not None and (not isinstance(v, str) or len(v) > _PUSH_MAX_STR):
+            return k + " is not a bounded string"
+    for k in _PUSH_ID_FIELDS:
+        v = data.get(k)
+        if v is not None and (not isinstance(v, str) or len(v) > _PUSH_ID_MAX):
+            return k + " is not a short string"
+    for k in _PUSH_NUM_FIELDS:
+        v = data.get(k)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))):
+            return k + " is not a number"
+    return ""
+
+
 def register_routes():
     """Register all /comcon/* routes on ComfyUI's aiohttp app. Returns True on success."""
     try:
@@ -654,10 +690,16 @@ def register_routes():
         # PAGE policy (core/route_policy) -- only the ComfyUI page on this
         # machine reaches this, so it IS "a tab".
         _last_comfy_sync = _time.time()
+        if (getattr(request, "content_length", None) or 0) > _PUSH_MAX_BODY_BYTES:
+            return _aio_web.Response(status=413, text="Push too large")
         try:
             data = await request.json()
         except Exception:
             return _aio_web.Response(status=400, text="Invalid JSON")
+        bad = _validate_push(data)
+        if bad:
+            diag.warning("[Comcon] workflow-push refused: %s", bad)
+            return _aio_web.Response(status=400, text="Invalid push: " + bad)
 
         # The node position rides the monitor's step POST
         # (jobs/node_position.py), the ONE progress master, which works with no
@@ -1568,6 +1610,12 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
         from ..core import pairing
         pairing.clear_sessions()               # the account left this worker: every browser signs in again
         return _aio_web.json_response({"ok": True})
+
+    async def _handle_sync_token(request):
+        """GET /comcon/sync-token -- the ComfyUI page asks once for the tab-sync proof (core/sync_token.py). Page checks
+        only (the table row): the same bar the sync calls had before 2.3.103, now the secret is what they need."""
+        from ..core import sync_token
+        return _aio_web.json_response({"token": sync_token.token()}, headers={"Cache-Control": "no-store"})
 
     async def _handle_sync_ready(request):
         """Called by comcon_sync.js when it finishes initializing."""

@@ -512,7 +512,9 @@ def _install_exec_handoff_hook(record, os_module=None):
             try:
                 record()
             except Exception:
-                pass
+                # never block the exec, but never hide why the hand-off intent was not recorded either (Rule 6)
+                diag.warning("[Comcon] exec hand-off intent was not recorded; the supervisor may relaunch ComfyUI",
+                             exc_info=True)
             return _orig(*args, **kwargs)
 
         _wrapped._comcon_handoff = True

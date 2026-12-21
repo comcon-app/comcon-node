@@ -88,6 +88,8 @@ ROUTES: tuple[Route, ...] = (
     Route("POST", "/comcon/command-ack", Policy.PAIR, "_handle_command_ack"),
     Route("POST", "/comcon/command-claim", Policy.PAIR, "_handle_command_claim"),
     Route("GET", "/comcon/sync-ready", Policy.PAIR, "_handle_sync_ready"),
+    # 2.3.103: the proof the six routes above now also need (core/sync_token.py). The page asks for it first.
+    Route("GET", "/comcon/sync-token", Policy.PAIR, "_handle_sync_token"),
     Route("POST", "/comcon/auth/login", Policy.PAIR, "_handle_auth_login"),
     Route("POST", "/comcon/auth/register", Policy.PAIR, "_handle_auth_register"),
     Route("POST", "/comcon/auth/logout", Policy.PAGE, "_handle_auth_logout"),
@@ -279,6 +281,13 @@ def enforce(route: Route, handler: Callable, *, json_response: Callable,
             if refused == PAIRING_REQUIRED:
                 return json_response({"error": PAIRING_REQUIRED}, status=401)
             return json_response({"error": FORBIDDEN, "policy": policy.value}, status=403)
+        from . import sync_token
+        if route.path in sync_token.SYNC_PATHS and not sync_token.valid(request):
+            # 2.3.103: page checks passed but the page did not show the per-process tab-sync proof (an old script in a
+            # tab open across a node restart, or a client that only forged the headers): the handler never runs.
+            _log_refusal(request, policy)
+            return json_response({"error": sync_token.REFUSED, "policy": policy.value}, status=403,
+                                 headers={"Cache-Control": "no-store"})
         request["comcon_peer"] = _peer(request)
         if policy in (Policy.PAGE, Policy.TOKEN_PAGE, Policy.PAIR):
             request["comcon_page_origin"] = local_origin.parse_host(request.headers.get("Host"))
