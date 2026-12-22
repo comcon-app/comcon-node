@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -162,8 +163,9 @@ from ..core.state import (
     ws_send,
 )
 from ..core.config import (
-    INSECURE_SERVER_MESSAGE, is_placeholder_token, load_config, resolve_server_url,
-    save_config_field, server_url_is_secure,
+    CONFIG_MISSING, CONFIG_OK, INSECURE_SERVER_MESSAGE, is_placeholder_token, load_config,
+    load_config_status, resolve_server_url, save_config_field, save_config_fields,
+    server_url_is_secure,
 )
 # The ONE gpu-name scrubber. Top-level import
 # is deliberate -- an inline `from ..connection.handshake import ...` inside the
@@ -181,6 +183,7 @@ from ..core.utils import (
     get_total_ram_mb,
 )
 from ..core import state
+from ..core.worker_headers import worker_auth_headers
 from ..core.redact import redact
 # The ONE way the node opens a browser.
 
@@ -210,6 +213,68 @@ _mint_disabled_until_relogin: bool = False
 _mint_disabled_warned: bool = False
 # One-shot guard so the startup stale-credential migration runs once.
 _stale_credentials_cleared: bool = False
+
+
+class _EditorFrameSender:
+    """2.3.105 (critic F2): sends the editor's WORKFLOW_CHANGED / GRAPH_SNAPSHOT frames from ONE thread.
+
+    ws_send serialises up to tens of MB of JSON, takes ws_send_lock (a tunnel thread can hold it for a
+    whole large frame) and writes a blocking socket: none of that may run on ComfyUI's aiohttp loop.
+    One thread keeps the frames in order across pushes; one waiting slot per kind (newest wins) bounds
+    the memory a slow socket can pin. WORKFLOW_CHANGED always goes before its GRAPH_SNAPSHOT."""
+
+    def __init__(self, send):
+        self._send = send
+        self._cv = threading.Condition()
+        self._wf = None
+        self._snap = None
+        self._thread = None
+        self._busy = False
+
+    def submit(self, wf_frame, snap_frame) -> None:
+        if wf_frame is None and snap_frame is None:
+            return
+        with self._cv:
+            if wf_frame is not None:
+                self._wf = wf_frame
+            if snap_frame is not None:
+                self._snap = snap_frame
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="comcon-editor-sender", daemon=True)
+                self._thread.start()
+            self._cv.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._cv:
+                while self._wf is None and self._snap is None:
+                    self._cv.wait()
+                wf, snap, self._wf, self._snap = self._wf, self._snap, None, None
+                self._busy = True
+            for frame in (wf, snap):
+                if frame is None:
+                    continue
+                try:
+                    self._send(frame)
+                except Exception as exc:
+                    diag.warning("[Comcon] editor frame %s not sent: %s", frame.get("type"), exc)
+            with self._cv:
+                self._busy = False
+                self._cv.notify_all()
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait until nothing is waiting or being sent (tests; shutdown). False on timeout."""
+        deadline = time.time() + timeout
+        with self._cv:
+            while self._wf is not None or self._snap is not None or self._busy:
+                left = deadline - time.time()
+                if left <= 0:
+                    return False
+                self._cv.wait(left)
+        return True
+
+
+_editor_sender = _EditorFrameSender(lambda frame: ws_send(frame))
 
 
 def _register_worker_after_login(server_url: str, jwt: Optional[str] = None) -> Optional[str]:
@@ -246,7 +311,7 @@ def _register_worker_after_login(server_url: str, jwt: Optional[str] = None) -> 
 
         # mint a fresh in-memory JWT when no interactive JWT was supplied.
         if not jwt:
-            jwt = _mint_worker_jwt()
+            jwt = _mint_single_flight()
         if not jwt:
             diag.warning("[Comcon] Cannot register worker: no JWT available (mint failed).")
             return
@@ -400,6 +465,24 @@ def _register_worker_after_login(server_url: str, jwt: Optional[str] = None) -> 
 LINK_TAKEN_MESSAGE = "This ComfyUI is linked to another Comcon account."
 
 
+def _ensure_machine_token() -> "str | None":
+    """The machine's worker_token, created on first setup. None when the config could not be read
+    (locked or damaged) or the new token could not be saved: a NEW identity is only ever made
+    over a file that is `ok` or `missing`, never over one we merely failed to read."""
+    cfg, status = load_config_status(writer=True)
+    if status not in (CONFIG_OK, CONFIG_MISSING):
+        diag.error("[Comcon] Not creating a machine identity: comcon_config.json is %s", status)
+        return None
+    worker_token = cfg.get("worker_token", "")
+    if is_placeholder_token(worker_token):
+        import secrets as _secrets
+        worker_token = _secrets.token_urlsafe(32)
+        if not save_config_field("worker_token", worker_token):        # machine identity only, not the account
+            return None
+        diag.info("[Comcon] Generated new machine identity token (first-time setup)")
+    return worker_token
+
+
 async def _confirm_sign_in_for_this_worker(server_url: str, jwt: str, email: str, tier: str) -> Optional[str]:
     """THE sign-in-is-the-link step (node 2.3.90, core/pairing.py): the server must accept THIS worker for the
     signed-in account (it answers 409 when another account owns it). Nothing of the sign-in (e-mail, tier, JWT) is
@@ -407,23 +490,24 @@ async def _confirm_sign_in_for_this_worker(server_url: str, jwt: str, email: str
     come here."""
     if not jwt:
         return None
-    worker_token = load_config().get("worker_token", "")
-    if is_placeholder_token(worker_token):
-        import secrets as _secrets
-        worker_token = _secrets.token_urlsafe(32)
-        save_config_field("worker_token", worker_token)        # machine identity only, not the account
-        diag.info("[Comcon] Generated new machine identity token (first-time setup)")
     loop = asyncio.get_event_loop()
+    # Disk work (read, fsync'd save, backup) runs off ComfyUI's event loop.
+    worker_token = await loop.run_in_executor(None, _ensure_machine_token)
+    if worker_token is None:
+        return None                       # config locked/damaged: never mint a new identity over it
     outcome = await loop.run_in_executor(None, _register_worker_after_login, server_url, jwt)
     if outcome != "ok":
         return outcome
-    old_email = (load_config().get("user_email") or "").strip().lower()
+    old_email = (await loop.run_in_executor(None, load_config)).get("user_email") or ""
+    old_email = old_email.strip().lower()
     if email and old_email and old_email != email.strip().lower():
         from ..core import pairing
         pairing.clear_sessions()           # another account now owns this worker: old browsers sign in again
+    fields = {"user_tier": tier}
     if email:
-        save_config_field("user_email", email)
-    save_config_field("user_tier", tier)
+        fields["user_email"] = email
+    if not await loop.run_in_executor(None, save_config_fields, fields):
+        diag.warning("[Comcon] Signed in, but the account details could not be saved to comcon_config.json")
     _seed_worker_jwt_cache(jwt)          # memory only; the refresh_token is never kept
     _ensure_result_sync_started(worker_token)
     # the WS reconnects with the (possibly new) worker_token
@@ -498,9 +582,73 @@ def _seed_worker_jwt_cache(jwt: str) -> None:
     derives `logged_in` from `_mint_worker_jwt()`, which is MORE honest reading a
     real mint than reading a credential the backend would reject.
     """
-    global _mint_disabled_until_relogin, _mint_disabled_warned
+    global _mint_disabled_until_relogin, _mint_disabled_warned, _status_mint_retry_after
     _mint_disabled_until_relogin = False
     _mint_disabled_warned = False
+    _status_mint_retry_after = 0.0      # a fresh login ends the status back-off
+
+
+# 2.3.105 (critic F2): ONE mint at a time, and never on ComfyUI's event loop. The mint is a blocking
+# urlopen (8 s timeout); it used to run inside the async status handler, and a transient failure was not
+# cached, so every panel poll could freeze ComfyUI for up to 8 s.
+_mint_lock = threading.Lock()
+_MINT_WAIT_S = 9.0                      # the register path waits for an in-flight mint at most this long
+_STATUS_MINT_BACKOFF_S = 30.0           # the STATUS caller does not retry a failed mint sooner
+_status_mint_retry_after: float = 0.0
+
+
+def _cached_jwt(headroom_s: float = 300.0) -> Optional[str]:
+    if _worker_jwt_cache and time.time() < (_worker_jwt_expires_at - headroom_s):
+        return _worker_jwt_cache
+    return None
+
+
+def _jwt_still_valid() -> bool:
+    """A minted JWT is cached and not expired (the answer while a mint is in flight or backing off)."""
+    return bool(_worker_jwt_cache) and time.time() < _worker_jwt_expires_at
+
+
+def _mint_single_flight(blocking: bool = True) -> Optional[str]:
+    """Single-flight wrapper over _mint_worker_jwt (see its docstring for the mint rules).
+
+    blocking=True (register, sign-in paths, always in an executor): wait for a mint already in flight
+    and use its result. blocking=False (the status poll): when one is in flight, answer from the cache
+    at once instead of queueing another 8 s thread."""
+    if _mint_disabled_until_relogin:
+        return None
+    hit = _cached_jwt()
+    if hit:
+        return hit
+    if blocking:
+        got = _mint_lock.acquire(timeout=_MINT_WAIT_S)
+    else:
+        got = _mint_lock.acquire(blocking=False)
+    if not got:
+        return _worker_jwt_cache if _jwt_still_valid() else None
+    try:
+        hit = _cached_jwt()             # a mint that finished while we waited
+        if hit:
+            return hit
+        return _mint_worker_jwt()
+    finally:
+        _mint_lock.release()
+
+
+def _status_logged_in() -> bool:
+    """`logged_in` for /comcon/status. Runs in an executor. Never queues a second mint, and after a
+    failed mint does not try again for _STATUS_MINT_BACKOFF_S (login, a good mint or re-link end it).
+    False once minting is disabled until re-login, so a logout always reads as a logout."""
+    global _status_mint_retry_after
+    if _mint_disabled_until_relogin:
+        return False
+    if time.time() < _status_mint_retry_after or _mint_lock.locked():
+        return _jwt_still_valid()
+    if _mint_single_flight(blocking=False):
+        return True
+    if _mint_disabled_until_relogin:
+        return False
+    _status_mint_retry_after = time.time() + _STATUS_MINT_BACKOFF_S
+    return _jwt_still_valid()
 
 
 def _mint_worker_jwt() -> Optional[str]:
@@ -521,7 +669,7 @@ def _mint_worker_jwt() -> Optional[str]:
     401 within the 60s cold-start grace window, and any transient error
     (5xx / network), return None to retry next cycle without disabling.
     """
-    global _worker_jwt_cache, _worker_jwt_expires_at
+    global _worker_jwt_cache, _worker_jwt_expires_at, _status_mint_retry_after
     global _mint_disabled_until_relogin, _mint_disabled_warned
 
     # Terminal stop: a prior mint definitively failed, wait for interactive re-login.
@@ -544,11 +692,7 @@ def _mint_worker_jwt() -> Optional[str]:
         req = urllib.request.Request(
             f"{http_url}/api/worker/auth/mint-jwt",
             data=b"",
-            headers={
-                "Content-Type": "application/json",
-                "X-Worker-Token": worker_token,
-                "User-Agent": _COMCON_UA,
-            },
+            headers=worker_auth_headers(worker_token, {"Content-Type": "application/json"}),
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=8) as resp_mint:
@@ -558,6 +702,7 @@ def _mint_worker_jwt() -> Optional[str]:
             return None
         _worker_jwt_cache = new_jwt
         _worker_jwt_expires_at = _jwt_exp_epoch(new_jwt)
+        _status_mint_retry_after = 0.0          # a good mint ends the status back-off
         diag.debug("[Comcon] Worker JWT minted on demand.")
         return new_jwt
     except urllib.error.HTTPError as exc:
@@ -741,15 +886,16 @@ def register_routes():
         capture_factor_asked = data.get("capture_factor_asked", 0) or 0
         capture_note = str(data.get("capture_note", "") or "")[:200]
 
+        _wf_frame = _snap_frame = None
         if workflow_json:
             # Lock write to current_workflow_cache (threading.Lock, not
             # asyncio.Lock — the write is a synchronous attribute assignment).
             with state._workflow_cache_lock:
                 state.current_workflow_cache = workflow_json
-            ws_send({"type": "WORKFLOW_CHANGED", "workflow_json": workflow_json})
+            _wf_frame = {"type": "WORKFLOW_CHANGED", "workflow_json": workflow_json}
 
         if png_base64 or png_data_url:
-            ws_send({
+            _snap_frame = {
                 "type": "GRAPH_SNAPSHOT",
                 "png_base64": png_base64,
                 "png_data_url": png_data_url,
@@ -764,7 +910,11 @@ def register_routes():
                 "capture_reason": capture_reason,  # telemetry
                 "capture_factor_asked": capture_factor_asked,  # telemetry
                 "capture_note": capture_note,  # telemetry
-            })
+            }
+
+        # The sockets writes (up to tens of MB of JSON, behind ws_send_lock) run on ONE sender thread, never
+        # on ComfyUI's event loop; a newer push replaces an older one still waiting (latest wins, in order).
+        _editor_sender.submit(_wf_frame, _snap_frame)
 
         return _aio_web.Response(text="ok")
 
@@ -1195,7 +1345,11 @@ def register_routes():
         # startup-race 401 is transient and does not trip the re-login disable
         # flag), and returns None without retrying once a terminal 401 has
         # disabled minting until interactive re-login.
-        _jwt_valid = bool(_mint_worker_jwt())
+        _loop = asyncio.get_running_loop()
+        try:
+            _jwt_valid = await asyncio.wait_for(_loop.run_in_executor(None, _status_logged_in), 3.0)
+        except asyncio.TimeoutError:
+            _jwt_valid = _jwt_still_valid()      # the mint keeps running in its thread; the panel is not held
 
         # cloud_token and jwt intentionally omitted from response.
         # The sidebar only needs logged_in (bool) -- raw tokens must not be
@@ -1586,9 +1740,10 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
         # worker_token is NOT cleared on logout — it's the machine's stable
         # identity, not the user's session. Resetting it on every logout caused
         # duplicate worker rows in the backend (AUTH-FIX-3F bug A).
-        save_config_field("user_email", "")
-        save_config_field("user_tier", "free")
-        save_config_field("jwt", "")
+        # One fsync'd write off the event loop; a refused save (config locked or damaged) must not
+        # be answered as "logged out" while the e-mail is still on disk.
+        _saved = await asyncio.get_event_loop().run_in_executor(
+            None, save_config_fields, {"user_email": "", "user_tier": "free", "jwt": ""})
         # drop the in-memory JWT and disable minting until interactive
         # re-login. Without this, the next status poll would mint a fresh JWT
         # from the still-valid worker_token and silently undo the logout.
@@ -1609,6 +1764,10 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
 
         from ..core import pairing
         pairing.clear_sessions()               # the account left this worker: every browser signs in again
+        if not _saved:
+            return _aio_web.json_response(
+                {"ok": False, "error": "Signed out here, but comcon_config.json could not be updated. "
+                                       "Close any program using the file and sign out again."}, status=500)
         return _aio_web.json_response({"ok": True})
 
     async def _handle_sync_token(request):

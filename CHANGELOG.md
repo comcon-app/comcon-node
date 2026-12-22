@@ -1,6 +1,19 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.105] - 2026-12-22
+### Fixed
+- Saving a setting (or signing out) while Windows or a virus scanner briefly locks `comcon_config.json`, or after a half-written file, no longer erases your worker link. The node now tells a locked file from a missing or damaged one, never writes over a locked one, restores a damaged one from the `.bak` copy next to it, and writes through a flushed temp file. The `.bak` holds the same worker token as the config and has the same owner-only permissions.
+- ComfyUI no longer freezes while the node waits on the network: the status page, the sign-in token request and editor syncing no longer block ComfyUI's event loop.
+- Large results through the tunnel no longer take several times their size in memory: files up to the backend's limit (about 48 MiB) are sent in pieces, and a larger one is refused straight away with a clear 413 instead of after reading it all.
+- A result that is sent again after an outage keeps its output folders (subfolder and type), instead of arriving as plain output files.
+### Changed
+- The node sends its machine identifier with its poll, token and sync requests (and a User-Agent on the node-registry sync), so the backend can tell workers apart even when two share the same name label. A refused node-registry sync (403) is now logged as a warning.
+
+## [2.3.104] - 2026-12-22
+### Fixed
+- Joining very short clips with a crossfade no longer makes the sound shorter than the picture. Before, a clip shorter than the half-second seam was blended into its neighbours twice on the sound side, so the joined sound could end a fraction of a second early (for example 3.75 s of sound under 4.0 s of picture). The sound now follows the same seams as the picture for clips of any length.
+
 ## [2.3.103] - 2026-12-21
 ### Security
 - The ComfyUI tab's editor sync calls now need a secret that only the node's own script in the tab gets (a new `/comcon/sync-token` route, same page checks, no sign-in and no step for you). A program that only copies the page's headers can no longer push a workflow to Comcon, read a queued one or claim an editor command. The workflow push also checks the size and kind of what it receives. A tab that is still running an older script across this update is not counted as an open tab, so the dashboard opens a fresh one that loads the new script. SECURITY.md now lists every route that works without a pairing session (14, not 6).

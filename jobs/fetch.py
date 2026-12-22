@@ -30,6 +30,7 @@ from ..core.state import diag
 from ..core.backends import get_httpx_module, HTTP_BACKEND
 from ..core.http_pool import http_for
 from ..core import state
+from ..core.worker_headers import worker_auth_headers
 from ..storage.jobs import mark_job_synced
 
 
@@ -97,7 +98,7 @@ def poll_fetch_job(server_url: str, worker_token: str) -> Optional[dict]:
             return None
     _httpx = get_httpx_module()
     url = server_url.rstrip("/") + "/api/worker/job"
-    headers = {"X-Worker-Token": worker_token, "X-Worker-Hostname": state.worker_hostname}
+    headers = worker_auth_headers(worker_token)
     # A 429 must not end the claim (the chain would idle until the backend's
     # 30 s backstop woke it): wait the server's Retry-After (bounded) and ask
     # again, at most _CLAIM_429_RETRIES times.
@@ -161,7 +162,7 @@ def poll_post_result(
     # step/max and always hit the early return below).
     if status == "running":
         progress_url = server_url.rstrip("/") + f"/api/worker/job/{job_id}/progress"
-        headers = {"X-Worker-Token": worker_token, "X-Worker-Hostname": state.worker_hostname, "Content-Type": "application/json"}
+        headers = worker_auth_headers(worker_token, {"Content-Type": "application/json"})
         parsed = json.loads(result_json) if result_json else {}
         step = parsed.get("progress")
         total = parsed.get("max")
@@ -239,7 +240,7 @@ def poll_post_result(
     traceback = parsed.get("traceback")
 
     url = server_url.rstrip("/") + f"/api/worker/job/{job_id}/result"
-    headers = {"X-Worker-Token": worker_token, "X-Worker-Hostname": state.worker_hostname, "Content-Type": "application/json"}
+    headers = worker_auth_headers(worker_token, {"Content-Type": "application/json"})
     payload: dict = {"status": status, "output_paths": output_paths}
     if output_files:
         payload["output_files"] = output_files

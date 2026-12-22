@@ -82,7 +82,7 @@ __all__ = [
 # Version + logger
 # ---------------------------------------------------------------------------
 
-COMCON_VERSION = "2.3.103"
+COMCON_VERSION = "2.3.105"
 
 diag = logging.getLogger("comcon_node")
 
@@ -157,7 +157,7 @@ ws_lock = threading.Lock()
 # connection. ws_send fires from many threads (the HTTP-tunnel pool, PONG
 # keepalives), so the write must be single-writer.
 ws_send_lock = threading.Lock()
-_config_lock = threading.Lock()  # Dedicated lock for config file reads/writes
+_config_lock = threading.RLock()  # Dedicated lock for config file reads/writes
 connected = False
 
 # WS-SEND-STORM: when the control WS drops mid-completion, in-flight HTTP_RESPONSE

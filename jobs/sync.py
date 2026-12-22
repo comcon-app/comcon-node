@@ -22,6 +22,7 @@ from typing import Optional
 from ..core.state import diag
 from ..core.backends import get_httpx_module, HTTP_BACKEND
 from ..core import state
+from ..core.worker_headers import worker_auth_headers
 from ..storage.jobs import (
     RESULT_SYNC_MAX_ATTEMPTS,
     cleanup_old_jobs,
@@ -143,11 +144,18 @@ class ResultSyncQueue:
             except (json.JSONDecodeError, TypeError):
                 output_paths = []
 
-            # output_files (subfolder+type metadata) is not persisted in the
-            # local_jobs table, so the retry path forwards it only if a future
-            # row carries it; absent today -> backend falls back to
+            # output_files (subfolder+type metadata) is stored with the row as JSON
+            # text, so a retried result keeps its subfolders; a row from before this
+            # column (or an unreadable value) sends none and the backend falls back to
             # type=output/no-subfolder.
-            output_files = job.get("output_files")
+            output_files = None
+            _of_raw = job.get("output_files")
+            if _of_raw:
+                try:
+                    _of = json.loads(_of_raw) if isinstance(_of_raw, str) else _of_raw
+                    output_files = _of if isinstance(_of, list) and _of else None
+                except (json.JSONDecodeError, TypeError):
+                    output_files = None
 
             outcome = self._post_result(
                 server_url, job_id, result_status, output_paths, error_message,
@@ -192,11 +200,7 @@ class ResultSyncQueue:
         SYNC_TRANSPORT or SYNC_PERMANENT (classify_status)."""
         _httpx = get_httpx_module()
         url = server_url.rstrip("/") + f"/api/worker/job/{job_id}/result"
-        headers = {
-            "X-Worker-Token": self._worker_token,
-            "X-Worker-Hostname": state.worker_hostname,
-            "Content-Type": "application/json",
-        }
+        headers = worker_auth_headers(self._worker_token, {"Content-Type": "application/json"})
         payload = {
             "status": result_status,
             "output_paths": output_paths,

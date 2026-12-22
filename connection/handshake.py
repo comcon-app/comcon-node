@@ -29,6 +29,7 @@ from ..core.state import diag, COMCON_VERSION, ws_send
 from ..core.config import load_config, save_config_field
 from ..core.utils import get_comfyui_port, build_os_name, build_cpu_model, get_total_ram_mb
 from ..core import state
+from ..core.worker_headers import worker_auth_headers
 from ..core import version_compat
 from ..core import comfy_ready
 
@@ -633,12 +634,7 @@ def sync_object_info(
             payload = json.dumps(body).encode("utf-8")
             cfg = load_config()
             sync_url = cfg.get("server_url", "").rstrip("/") + "/api/worker/sync-registry"
-            _headers = {
-                "X-Worker-Token": cfg.get("worker_token", ""),
-                "Content-Type": "application/json",
-            }
-            if state.worker_hostname:
-                _headers["X-Worker-Hostname"] = state.worker_hostname
+            _headers = worker_auth_headers(cfg.get("worker_token", ""), {"Content-Type": "application/json"})
             req = urllib.request.Request(
                 sync_url, data=payload,
                 headers=_headers,
@@ -656,7 +652,7 @@ def sync_object_info(
             # patterns (pre-AUTH-FIX-3I dedup). Retrying 3× in the same minute
             # reinforces the flag — return immediately so the IP can heal.
             if exc.code == 403:
-                diag.debug("[Comcon] sync-registry 403 from CF -- skipping retries (IP reputation will heal faster without them)")
+                diag.warning("[Comcon] sync-registry 403 from CF -- skipping retries (IP reputation will heal faster without them)")
                 return (None, False)
             if _attempt < 2:
                 diag.debug("[Comcon] Sync registry attempt %d failed: %s - retrying in 10s", _attempt + 1, exc)

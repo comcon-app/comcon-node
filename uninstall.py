@@ -62,11 +62,10 @@ def _write_config(data_dir: str, **fields) -> bool:
     if cfg is None:
         return False
     cfg.update(fields)
-    from core.config import open_private
-    with open_private(path + ".tmp") as fh:
-        json.dump(cfg, fh, indent=2)
-    os.replace(path + ".tmp", path)
-    return True
+    # the node's ONE writer: fsync'd, and the same-generation .bak follows (a stale .bak must
+    # never bring the signed-out worker_token back)
+    from core.config import write_config_at
+    return write_config_at(path, cfg)
 
 
 def _turn_off(data_dir: str) -> bool:

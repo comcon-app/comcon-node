@@ -247,7 +247,12 @@ def _audio_blocks(clips, fps, between, skip, cancel, deadline) -> Iterator["nump
                 if hold.shape[1] > m:
                     yield hold[:, :hold.shape[1] - m]
                 a = (np.arange(m, dtype=np.float32) + 1) / (m + 1)
-                buf = np.concatenate([hold[:, hold.shape[1] - m:] * (1 - a) + head[:, :m] * a, head[:, m:]], axis=1)
+                # The blended part is out for good (the video does the same): it
+                # never joins the held-back tail, so a clip shorter than the seam
+                # is not blended a second time against the next clip.
+                if m:
+                    yield hold[:, hold.shape[1] - m:] * (1 - a) + head[:, :m] * a
+                buf = head[:, m:]
             else:
                 m1, m2 = hold.shape[1], min(T, head.shape[1])
                 if m1:

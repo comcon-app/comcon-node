@@ -73,3 +73,7 @@ Two residuals, disclosed on purpose:
 - **Changed:** `__init__.py` removes one legacy variable of an older node version (`os.environ.pop`) from ComfyUI's own process at start; `uninstall.py` sets `COMCON_UNINSTALL=1` in the uninstaller's own process only. Nothing else is set. The helper starts the restarted ComfyUI with that saved environment, plus a few `COMCON_` markers, as the new process's environment.
 - **`os.execv` / `os.execve`:** the node wraps these in ComfyUI's process so that a ComfyUI-Manager restart is recorded and the helper does not start a second ComfyUI. It changes nothing else about them.
 The node does not read your browser data, SSH keys, cloud credentials or password stores.
+
+## Config backup file (2.3.105)
+
+Next to `comcon_config.json` the node keeps `comcon_config.json.bak`, a same-content copy it restores from if the config is ever found half-written. It holds the same worker token as the config and is written with the same owner-only permissions; treat it exactly like the config file.

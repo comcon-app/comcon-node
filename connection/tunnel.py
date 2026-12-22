@@ -8,6 +8,8 @@ the Comcon cloud server and the local ComfyUI instance.
 """
 
 import base64
+import contextlib
+import json
 import logging
 import urllib.request
 import urllib.error
@@ -78,13 +80,109 @@ class _TooLarge(Exception):
     pass
 
 
-def _read_capped(chunks) -> bytes:
+def _read_capped(chunks, cap: int = TUNNEL_MAX_RESPONSE_BYTES) -> bytes:
     out = bytearray()
     for chunk in chunks:
         out += chunk
-        if len(out) > TUNNEL_MAX_RESPONSE_BYTES:
+        if len(out) > cap:
             raise _TooLarge()
     return bytes(out)
+
+
+#: 2.3.105 (critic F3): an answer above this many bytes is STREAMED to the backend in parts instead of
+#: being read whole (the whole-file read plus its base64 copies cost 3-5x the file in ComfyUI's RAM).
+STREAM_MIN_BYTES = 8 * 1024 * 1024
+_TOO_LARGE_DETAIL = "The file is too large to send through the tunnel."
+
+
+def offer_raw_chunk(offer) -> int:
+    """Raw bytes per part for a server chunk offer: a multiple of 3, so every part is complete base64
+    (no inner padding) and the parts joined equal the base64 of the whole body."""
+    return (int(offer["part_bytes"]) // 4) * 3
+
+
+def offer_budget(offer) -> "int | None":
+    """The largest decoded body the server's offer can carry (max_parts parts), or None without an offer.
+    The backend refuses more (TUNNEL_CHUNK_MAX_PARTS x PART_BYTES of base64), so reading more is waste."""
+    if not offer:
+        return None
+    return offer_raw_chunk(offer) * int(offer["max_parts"])
+
+
+def too_large_response() -> dict:
+    """The honest 413 for an answer the tunnel cannot carry (same body tunnel_response_frames sends)."""
+    return {"status": 413, "headers": {"content-type": "application/json"},
+            "body": base64.b64encode(json.dumps({"detail": _TOO_LARGE_DETAIL}).encode()).decode("ascii")}
+
+
+class StreamLengthError(Exception):
+    """The local answer did not match its Content-Length (short or long)."""
+
+
+class StreamedResponse:
+    """A large local answer that is sent in parts without ever being held whole.
+
+    `parts()` yields (seq, base64 text) with exactly `raw_chunk` raw bytes per part (the last may be
+    shorter); `total` is known up front from Content-Length. The generator closes the local connection
+    in a finally, so an abandoned or failed transfer never leaks a connection or a pool thread."""
+
+    def __init__(self, content_length: int, raw_chunk: int, source, closer):
+        self.content_length = content_length
+        self.raw_chunk = raw_chunk
+        self.total = -(-content_length // raw_chunk)
+        self._source = source
+        self._closer = closer
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._closer()
+
+    def parts(self):
+        buf = bytearray()
+        got = 0
+        seq = 0
+        try:
+            for piece in self._source:
+                got += len(piece)
+                if got > self.content_length:
+                    raise StreamLengthError("longer than its Content-Length (%d)" % self.content_length)
+                buf += piece
+                while len(buf) >= self.raw_chunk:
+                    yield seq, base64.b64encode(bytes(buf[:self.raw_chunk])).decode("ascii")
+                    del buf[:self.raw_chunk]
+                    seq += 1
+            if got != self.content_length:
+                raise StreamLengthError("%d of %d bytes" % (got, self.content_length))
+            if buf:
+                yield seq, base64.b64encode(bytes(buf)).decode("ascii")
+        finally:
+            self.close()
+
+
+def _plan(method: str, status: int, headers, offer):
+    """How to carry one local answer: ("stream", content_length) | ("too_large", None) | ("buffer", cap).
+
+    Only an answer with a real body and a trustworthy Content-Length may stream: never HEAD / 204 / 304 /
+    1xx, and never one with a Content-Encoding (the client library decodes it, so the bytes read would
+    not match the length). An over-budget length is refused without reading the body."""
+    budget = offer_budget(offer)
+    cap = TUNNEL_MAX_RESPONSE_BYTES if budget is None else min(TUNNEL_MAX_RESPONSE_BYTES, budget)
+    if budget is None or str(method).upper() == "HEAD" or status in (204, 304) or status < 200:
+        return "buffer", cap
+    enc = str(headers.get("content-encoding", "")).strip().lower()
+    try:
+        length = int(headers.get("content-length", ""))
+    except (TypeError, ValueError):
+        return "buffer", cap
+    if length < 0 or (enc and enc != "identity"):
+        return "buffer", cap
+    if length > budget:
+        return "too_large", None
+    if length > STREAM_MIN_BYTES:
+        return "stream", length
+    return "buffer", cap
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -98,13 +196,18 @@ _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def make_http_request(method: str, path: str, headers: dict, body_b64: str,
-                      timeout_s: object = None) -> dict:
+                      timeout_s: object = None, offer: "dict | None" = None) -> dict:
     """
     Forward an HTTP_REQUEST to the local ComfyUI instance.
     Returns a dict suitable for sending back as HTTP_RESPONSE.
 
     timeout_s: the backend-supplied budget from the frame (see
     coerce_tunnel_timeout_s); None -> DEFAULT_TUNNEL_TIMEOUT_S.
+
+    offer: the server's chunk offer ({part_bytes, max_parts}), SNAPSHOT by the caller at the start of
+    the transfer. With an offer, an over-budget answer is refused (413) without reading it, and a large
+    answer with a Content-Length comes back as {"status", "headers", "stream": StreamedResponse}
+    instead of a "body" (see _plan). No offer: today's behaviour.
     """
     budget = coerce_tunnel_timeout_s(timeout_s)
     port = get_comfyui_port()
@@ -154,25 +257,39 @@ def make_http_request(method: str, path: str, headers: dict, body_b64: str,
 
     _httpx = get_httpx_module()
     if HTTP_BACKEND == "httpx" and _httpx is not None:
+        stack = contextlib.ExitStack()
         try:
-            with _httpx.Client(timeout=budget, follow_redirects=False) as client:
-                with client.stream(method, url, headers=safe_headers, content=body_bytes,
-                                   follow_redirects=False) as resp:
-                    content = _read_capped(resp.iter_bytes())
-                    return {
-                        "status": resp.status_code,
-                        "headers": dict(resp.headers),
-                        "body": base64.b64encode(content).decode("ascii"),
-                    }
+            client = stack.enter_context(_httpx.Client(timeout=budget, follow_redirects=False))
+            resp = stack.enter_context(client.stream(method, url, headers=safe_headers, content=body_bytes,
+                                                     follow_redirects=False))
+            resp_headers = dict(resp.headers)
+            how, arg = _plan(method, resp.status_code, {k.lower(): v for k, v in resp_headers.items()}, offer)
+            if how == "too_large":
+                diag.warning("[Comcon] tunnel answer of %s bytes is over the server's limit; not read: %s %s",
+                             resp_headers.get("content-length") or resp_headers.get("Content-Length"), method,
+                             path.split("?", 1)[0])
+                return too_large_response()
+            if how == "stream":
+                owner = stack.pop_all()          # the generator now owns the connection
+                return {"status": resp.status_code, "headers": resp_headers,
+                        "stream": StreamedResponse(arg, offer_raw_chunk(offer), resp.iter_bytes(), owner.close)}
+            content = _read_capped(resp.iter_bytes(), arg)
+            return {
+                "status": resp.status_code,
+                "headers": resp_headers,
+                "body": base64.b64encode(content).decode("ascii"),
+            }
         except _TooLarge:
-            diag.warning("[Comcon] tunnel answer over %d bytes refused: %s %s", TUNNEL_MAX_RESPONSE_BYTES, method,
-                         path.split("?", 1)[0])
-            return {"status": 502, "headers": {}, "body": ""}
+            diag.warning("[Comcon] tunnel answer over the limit refused: %s %s", method, path.split("?", 1)[0])
+            return too_large_response() if offer else {"status": 502, "headers": {}, "body": ""}
         except Exception as exc:
             diag.warning("[Comcon] httpx tunnel error: %s", exc)
             return {"status": 502, "headers": {}, "body": ""}
+        finally:
+            stack.close()
 
     # urllib fallback
+    stack = contextlib.ExitStack()
     try:
         req = urllib.request.Request(
             url,
@@ -180,21 +297,29 @@ def make_http_request(method: str, path: str, headers: dict, body_b64: str,
             headers=safe_headers,
             method=method,
         )
-        with _NO_REDIRECT_OPENER.open(req, timeout=budget) as resp:
-            resp_body = resp.read(TUNNEL_MAX_RESPONSE_BYTES + 1)
-            if len(resp_body) > TUNNEL_MAX_RESPONSE_BYTES:
-                raise _TooLarge()
-            resp_body_b64 = base64.b64encode(resp_body).decode("ascii")
-            resp_headers = dict(resp.headers)
-            return {
-                "status": resp.status,
-                "headers": resp_headers,
-                "body": resp_body_b64,
-            }
+        resp = stack.enter_context(_NO_REDIRECT_OPENER.open(req, timeout=budget))
+        resp_headers = dict(resp.headers)
+        how, arg = _plan(method, resp.status, {k.lower(): v for k, v in resp_headers.items()}, offer)
+        if how == "too_large":
+            diag.warning("[Comcon] tunnel answer is over the server's limit; not read: %s %s", method,
+                         path.split("?", 1)[0])
+            return too_large_response()
+        if how == "stream":
+            owner = stack.pop_all()              # the generator now owns the connection
+            return {"status": resp.status, "headers": resp_headers,
+                    "stream": StreamedResponse(arg, offer_raw_chunk(offer), iter(lambda: resp.read(1 << 20), b""),
+                                               owner.close)}
+        resp_body = resp.read(arg + 1)
+        if len(resp_body) > arg:
+            raise _TooLarge()
+        return {
+            "status": resp.status,
+            "headers": resp_headers,
+            "body": base64.b64encode(resp_body).decode("ascii"),
+        }
     except _TooLarge:
-        diag.warning("[Comcon] tunnel answer over %d bytes refused: %s %s", TUNNEL_MAX_RESPONSE_BYTES, method,
-                     path.split("?", 1)[0])
-        return {"status": 502, "headers": {}, "body": ""}
+        diag.warning("[Comcon] tunnel answer over the limit refused: %s %s", method, path.split("?", 1)[0])
+        return too_large_response() if offer else {"status": 502, "headers": {}, "body": ""}
     except urllib.error.HTTPError as exc:
         body = exc.read(TUNNEL_MAX_RESPONSE_BYTES) if exc.fp else b""
         return {
@@ -205,3 +330,5 @@ def make_http_request(method: str, path: str, headers: dict, body_b64: str,
     except Exception as exc:
         diag.warning("[Comcon] urllib tunnel error: %s", exc)
         return {"status": 502, "headers": {}, "body": ""}
+    finally:
+        stack.close()

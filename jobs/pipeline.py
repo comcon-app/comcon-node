@@ -770,6 +770,7 @@ def monitor_comfyui_ws(
                 status="completed",
                 result_status="completed",
                 output_paths=json.dumps(output_filenames),
+                output_files=json.dumps(output_files) if output_files else None,
                 completed_at=_now(),
             )
         except Exception as e:
@@ -827,6 +828,7 @@ def poll_history_for_completion(
                                 status="completed",
                                 result_status="completed",
                                 output_paths=json.dumps(filenames),
+                                output_files=json.dumps(files_meta) if files_meta else None,
                                 completed_at=_now(),
                             )
                         except Exception as e:

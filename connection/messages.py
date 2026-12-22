@@ -33,7 +33,7 @@ from ..core.state import (
     ConnectionState,
     ws_send,
 )
-from ..core.config import drop_retired_fields, load_config, save_config_field
+from ..core.config import drop_retired_fields, load_config, save_config_field, save_config_fields
 from ..core import supervisor_link as _supervisor_link
 from ..core.redact import redact
 from ..core.utils import get_comfyui_port, set_cached_tier
@@ -175,12 +175,44 @@ def tunnel_response_frames(payload: dict, offer) -> list:
     return frames
 
 
-def send_tunnel_response(payload: dict) -> bool:
+def send_streamed_tunnel_response(request_id: str, result: dict) -> None:
+    """Send a StreamedResponse (connection/tunnel.py) as HTTP_RESPONSE_CHUNK parts, one at a time, so the
+    file is never held whole (2.3.105, critic F3). Frames equal what tunnel_response_frames would build.
+
+    A local failure after the first part (short read, ComfyUI error, a length that lies) is answered
+    with ONE plain HTTP_RESPONSE 502 for the same request_id: the backend resolves the pending request
+    at once and drops the parts, instead of waiting for its 120 s part timeout. A control socket that
+    dropped mid-stream is NOT retried (the whole body is not buffered any more; the backend fails that
+    socket's requests on reconnect and the caller asks again)."""
+    stream = result["stream"]
+    try:
+        for seq, part in stream.parts():
+            frame = {"type": "HTTP_RESPONSE_CHUNK", "request_id": request_id, "seq": seq,
+                     "total": stream.total, "body_part": part}
+            if seq == 0:
+                frame["status"] = result["status"]
+                frame["headers"] = result["headers"]
+            if not ws_send(frame):
+                diag.warning("[Comcon] control socket dropped during a streamed tunnel answer (%s, part %d of %d)",
+                             request_id, seq, stream.total)
+                return
+    except Exception as exc:
+        diag.warning("[Comcon] streamed tunnel answer %s failed: %s", request_id, exc)
+        ws_send({"type": "HTTP_RESPONSE", "request_id": request_id, "status": 502,
+                 "headers": {"content-type": "application/json"},
+                 "body": base64.b64encode(json.dumps(
+                     {"detail": "The computer could not finish sending the file."}).encode()).decode("ascii")})
+    finally:
+        stream.close()
+
+
+def send_tunnel_response(payload: dict, offer=None) -> bool:
     """Send one tunnelled HTTP response, in parts when the server offered it
     (so no single control-WS frame has to carry a whole large image). False
     when a frame could not be sent: the caller then buffers the WHOLE response
-    for the re-send path."""
-    for frame in tunnel_response_frames(payload, state.tunnel_chunks):
+    for the re-send path. `offer`: the snapshot the transfer was sized for
+    (default: the current state.tunnel_chunks)."""
+    for frame in tunnel_response_frames(payload, offer or state.tunnel_chunks):
         if not ws_send(frame):
             return False
     return True
@@ -508,12 +540,16 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
             # dict, so the only thing that can raise here is ws_send; guard it
             # so a send failure logs instead of dying silently in the pool.
             try:
-                if frame_timeout_s is None:
-                    result = make_http_request(method, path, headers, body_b64)
-                else:
-                    result = make_http_request(
-                        method, path, headers, body_b64, timeout_s=frame_timeout_s
-                    )
+                # The server's chunk offer, SNAPSHOT once for the whole transfer (a reconnect mid-way can
+                # change or clear state.tunnel_chunks; the offer this answer was sized for is the one used).
+                _offer = state.tunnel_chunks
+                _kw = {} if frame_timeout_s is None else {"timeout_s": frame_timeout_s}
+                if _offer:
+                    _kw["offer"] = _offer
+                result = make_http_request(method, path, headers, body_b64, **_kw)
+                if "stream" in result:
+                    send_streamed_tunnel_response(request_id, result)
+                    return
                 response_payload = {
                     "type": "HTTP_RESPONSE",
                     "request_id": request_id,
@@ -521,7 +557,7 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
                     "headers": result["headers"],
                     "body": result["body"],
                 }
-                if not send_tunnel_response(response_payload):
+                if not send_tunnel_response(response_payload, **({"offer": _offer} if _offer else {})):
                     # WS-SEND-STORM: the control WS is down (ws_send's OPEN guard
                     # returned False WITHOUT raising, so no per-response warning
                     # storm). Do NOT drop the image bytes: buffer them so they
@@ -1088,10 +1124,10 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
 
     elif msg_type == "FORCE_LOGOUT":
         diag.warning("[Comcon] Force logout received from server. Clearing credentials.")
-        save_config_field("worker_token", "paste-your-token-here")
-        save_config_field("user_email", "")
-        save_config_field("user_tier", "free")
-        save_config_field("jwt", "")
+        if not save_config_fields({"worker_token": "paste-your-token-here", "user_email": "",
+                                   "user_tier": "free", "jwt": ""}):
+            diag.error("[Comcon] FORCE_LOGOUT: the credentials could NOT be cleared from comcon_config.json "
+                       "(file locked or damaged); they are dropped from memory only")
         drop_retired_fields()       # a cloud_token an older node saved (2.3.89: never stored any more)
         # Defence in depth. Clearing the DISK config is NOT
         # enough: api/routes.py holds the minted worker JWT in a MODULE-LEVEL
