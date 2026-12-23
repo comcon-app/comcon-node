@@ -1,6 +1,10 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.106] - 2026-12-22
+### Fixed
+- A model file you add to ComfyUI's diffusion_models or unet folder (LTX, Wan, MiniMax, GGUF builds) now shows up in Comcon within about a minute, like checkpoints and LoRAs do. Before, it took up to about 14 minutes.
+
 ## [2.3.105] - 2026-12-22
 ### Fixed
 - Saving a setting (or signing out) while Windows or a virus scanner briefly locks `comcon_config.json`, or after a half-written file, no longer erases your worker link. The node now tells a locked file from a missing or damaged one, never writes over a locked one, restores a damaged one from the `.bak` copy next to it, and writes through a flushed temp file. The `.bak` holds the same worker token as the config and has the same owner-only permissions.

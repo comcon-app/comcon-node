@@ -130,8 +130,10 @@ _REGISTRY_BACKOFF = [30, 60, 120, 240, 480]
 # A model file added or removed (a new LoRA, a checkpoint) is synced within about a minute
 # instead of at the next 12-minute turn: every _MODEL_FILES_CHECK_S the loop compares the file
 # lists of the folders comcon.run reads, and syncs at once when they changed.
+# unet_gguf: ComfyUI lists diffusion_models / unet WITHOUT .gguf files; the ComfyUI-GGUF pack registers
+# this key for them. A key ComfyUI does not have (no such pack, an older ComfyUI) is skipped.
 _MODEL_FILES_CHECK_S = 60.0
-_MODEL_FOLDERS = ("checkpoints", "loras", "vae", "controlnet")
+_MODEL_FOLDERS = ("checkpoints", "loras", "vae", "controlnet", "diffusion_models", "unet", "unet_gguf")
 
 
 def _model_files_fingerprint():
