@@ -293,6 +293,11 @@ def _poll_identity_then_sync(worker_token: str, server_url: str) -> None:
     _registry_resync_loop(worker_token, server_url, alive=_poll_alive, notify=False)
 
 
+# The reason of a 4008 close that means "sign in again" (backend/core/worker_auth.py REAUTH_WS_CLOSE_REASON). Every
+# other 4008 (bad signature, clock skew) says nothing about the sign-in.
+REAUTH_CLOSE_REASON = "reauth_required"
+
+
 # RFC 6455 close-code → human label. Only the codes we expect from a
 # legitimate server during normal operation are listed; codes 4xxx
 # (application close codes like 4008 auth-fail, 4009 duplicate, 4011
@@ -1076,6 +1081,9 @@ def ws_loop() -> None:
                     _console.user("AUTH_INVALID", once_key="close")
                     log_local("CRITICAL", "Worker auth failed (4008): token or signature invalid")
                     state.set_connection_detail("auth_rejected")
+                    if str(close_msg or "").strip() == REAUTH_CLOSE_REASON:
+                        from ..api.routes import require_relogin
+                        require_relogin()
                 force_dormant[0] = True
             elif close_status_code == 4009:
                 diag.debug("[Comcon] Duplicate connection detected (code=4009)")

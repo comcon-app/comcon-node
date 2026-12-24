@@ -32,6 +32,15 @@ export function signInStep(ps) {
 }
 
 /**
+ * The open panel shows "This ComfyUI is linked." (`home`: this browser is signed in here, `linked`: it is not), but
+ * the server has asked this worker to sign in again (the password was changed): the sign-in card takes its place.
+ * Only the server's own word (`reloginRequired`) counts, never a failed read, and no other card is ever replaced.
+ */
+export function mustSignInAgain(shownState, reloginRequired) {
+  return reloginRequired === true && (shownState === "home" || shownState === "linked");
+}
+
+/**
  * Wait for an OAuth sign-in by reading the node's state, not the popup.
  *
  * @param {object} o

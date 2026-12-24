@@ -211,6 +211,10 @@ _worker_jwt_expires_at: float = 0.0
 # interactive re-login clears it. Prevents any 401 retry storm.
 _mint_disabled_until_relogin: bool = False
 _mint_disabled_warned: bool = False
+# True after the server said, in so many words, that this worker must sign in again (a 4008 close with the reason
+# reauth_required, or a mint 401 with worker_reauth_required: the password was changed). The panel then shows its
+# sign-in card. Never set by a network error, a timeout or a 5xx. A sign-in or a good mint clears it.
+_relogin_required: bool = False
 # One-shot guard so the startup stale-credential migration runs once.
 _stale_credentials_cleared: bool = False
 
@@ -582,10 +586,23 @@ def _seed_worker_jwt_cache(jwt: str) -> None:
     derives `logged_in` from `_mint_worker_jwt()`, which is MORE honest reading a
     real mint than reading a credential the backend would reject.
     """
-    global _mint_disabled_until_relogin, _mint_disabled_warned, _status_mint_retry_after
+    global _mint_disabled_until_relogin, _mint_disabled_warned, _status_mint_retry_after, _relogin_required
+    _relogin_required = False
     _mint_disabled_until_relogin = False
     _mint_disabled_warned = False
     _status_mint_retry_after = 0.0      # a fresh login ends the status back-off
+
+
+def require_relogin() -> None:
+    """The server closed the control link with "sign in again": the kept worker JWT is no longer a sign-in.
+
+    Drops it, so /comcon/status stops answering logged_in from the cache (up to 24 h) and the panel offers the
+    sign-in. Minting is NOT disabled here: the next status poll asks the server, which refuses (terminal 401) while
+    the worker is locked, or mints once it is free again. The worker_token stays, as on logout."""
+    global _worker_jwt_cache, _worker_jwt_expires_at, _relogin_required
+    _worker_jwt_cache = None
+    _worker_jwt_expires_at = 0.0
+    _relogin_required = True
 
 
 # 2.3.105 (critic F2): ONE mint at a time, and never on ComfyUI's event loop. The mint is a blocking
@@ -670,7 +687,7 @@ def _mint_worker_jwt() -> Optional[str]:
     (5xx / network), return None to retry next cycle without disabling.
     """
     global _worker_jwt_cache, _worker_jwt_expires_at, _status_mint_retry_after
-    global _mint_disabled_until_relogin, _mint_disabled_warned
+    global _mint_disabled_until_relogin, _mint_disabled_warned, _relogin_required
 
     # Terminal stop: a prior mint definitively failed, wait for interactive re-login.
     if _mint_disabled_until_relogin:
@@ -703,6 +720,7 @@ def _mint_worker_jwt() -> Optional[str]:
         _worker_jwt_cache = new_jwt
         _worker_jwt_expires_at = _jwt_exp_epoch(new_jwt)
         _status_mint_retry_after = 0.0          # a good mint ends the status back-off
+        _relogin_required = False               # the server takes this worker again
         diag.debug("[Comcon] Worker JWT minted on demand.")
         return new_jwt
     except urllib.error.HTTPError as exc:
@@ -728,6 +746,8 @@ def _mint_worker_jwt() -> Optional[str]:
             if any(sig in detail for sig in _TERMINAL_MINT_SIGNALS):
                 # Definitive rejection -- stop minting until interactive re-login.
                 _mint_disabled_until_relogin = True
+                if "worker_reauth_required" in detail:
+                    _relogin_required = True
                 if not _mint_disabled_warned:
                     _mint_disabled_warned = True
                     diag.warning(
@@ -1369,6 +1389,7 @@ def register_routes():
             "connection_detail": state.connection_detail,
             "connection_detail_since": state.connection_detail_since,
             "logged_in": _jwt_valid,
+            "relogin_required": _relogin_required,
             "version": COMCON_VERSION,
             "dashboard_url": dashboard_url,
         }
@@ -1710,7 +1731,7 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
         # only the boolean leaves this handler
         linked = bool(cfg.get("worker_id") and cfg.get("user_email")) and not is_placeholder_token(
             cfg.get("worker_token", ""))
-        return _aio_web.json_response(pairing.public_state(request, linked, is_connected()))
+        return _aio_web.json_response(pairing.public_state(request, linked, is_connected(), linked and _relogin_required))
 
     async def _handle_link(request):
         """POST /comcon/link -- the "Link and open dashboard" click: the link cookie a CONFIRMED sign-in left becomes this

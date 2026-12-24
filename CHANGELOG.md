@@ -1,6 +1,12 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.108] - 2026-12-24
+### Fixed
+- Several refresh requests from the dashboard at once no longer make the node scan your models folders again for each one: those that come during a scan share the next one.
+- Saving a setting from the dashboard (start after a reboot, restart after a crash, analytics consent, local Comi model) no longer delays a Stop on a slow disk.
+- After you change your Comcon password, the Comcon panel in ComfyUI shows the sign-in card within a few seconds. Before, it kept saying "This ComfyUI is linked." until you pressed Sign out or restarted ComfyUI. A lost connection or a server that does not answer does not bring up that card.
+
 ## [2.3.107] - 2026-12-23
 ### Added
 - Clips and sound can follow each other from step to step. When Comcon asks for it, the node copies a clip that is already on this PC into ComfyUI's input folder, saves the sound of a video there as a wav, and sets a workflow's length so the video covers its sound. It reads only files in the output, temp and input folders and never downloads anything. A step that cannot be done fails the job with a clear reason instead of rendering the wrong file, and the files made for a job that fails or is stopped before its render are removed again.

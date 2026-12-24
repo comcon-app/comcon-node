@@ -396,15 +396,17 @@ def set_cookie(resp: Any, token: str) -> None:
                     max_age=COOKIE_MAX_AGE_S)
 
 
-def public_state(request: Any = None, linked: bool = False, connected: bool = False) -> dict:
+def public_state(request: Any = None, linked: bool = False, connected: bool = False,
+                 relogin: bool = False) -> dict:
     """All a page without a session may learn: whether this worker is linked and connected to comcon.run (the logo
-    dot; no e-mail, no account), and this browser's OWN step -- paired, a confirmed sign-in waiting for its Link click,
-    the code asked for. Booleans only; issues nothing."""
+    dot; no e-mail, no account), whether the server asks this worker to sign in again, and this
+    browser's OWN step -- paired, a confirmed sign-in waiting for its Link click, the code asked for. Booleans only; issues nothing."""
     if request is None:
         return {"linked": bool(linked), "connected": bool(connected), "paired": False, "link": False, "code": False,
-                "relink": False}
+                "relink": False, "relogin": bool(relogin)}
     return {"linked": bool(linked), "connected": bool(connected), "paired": has_session(request),
-            "link": has_link(request), "code": link_needs_code(request), "relink": link_is_relink(request)}
+            "link": has_link(request), "code": link_needs_code(request), "relink": link_is_relink(request),
+            "relogin": bool(relogin)}
 
 
 # --- tests --------------------------------------------------------------------------------------------------------

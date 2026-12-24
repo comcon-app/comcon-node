@@ -41,6 +41,7 @@ from ..core.utils import get_comfyui_port, set_cached_tier
 from ..core import state
 from ..storage import _now
 from ..storage.jobs import update_local_job, delete_jobs_for_user, get_local_prompt_id
+from . import settings_thread
 from .tunnel import is_request_allowed, make_http_request
 from .llm_door import (
     make_llm_request,
@@ -490,32 +491,127 @@ def _file_identity_time(st) -> float:
     return newest
 
 
-_inventory_lock = threading.Lock()         # one scan at a time
+_inventory_lock = threading.Lock()         # guards the two below
+_inventory_waiting: list = []              # request ids that no scan has started for yet
+_inventory_running = False                 # True while the one scan thread is alive
 
 
-def _send_inventory(request_id) -> None:
-    """Scan this machine's nodes, models and free disk space, and answer with the ``request_id`` of the
-    INVENTORY_REFRESH that asked. A part that fails is sent empty, so the server always gets its answer."""
-    nodes, models, free_disk = [], [], {}
+def _request_inventory(request_id) -> None:
+    """Have ``request_id`` answered by a scan that starts after now. There is one scan thread at most, and all
+    requests that come during a scan share the next one, so a burst never queues a scan each."""
+    global _inventory_running
     with _inventory_lock:
-        try:
-            from ..core.telemetry import get_installed_nodes, get_installed_models
-            nodes = get_installed_nodes()
-            models = get_installed_models()
-        except Exception:
-            diag.exception("[Comcon] INVENTORY_REFRESH node/model scan failed")
-        try:
-            from ..power_tools import free_disk_by_folder
-            free_disk = free_disk_by_folder()
-        except Exception:
-            diag.exception("[Comcon] INVENTORY_REFRESH disk scan failed")
-    ws_send({
-        "type": "INVENTORY_REFRESH_RESULT",
-        "request_id": request_id,
-        "nodes": nodes,
-        "models": models,
-        "free_disk": free_disk,
-    })
+        _inventory_waiting.append(request_id)
+        if _inventory_running:
+            return
+        _inventory_running = True
+    try:
+        threading.Thread(target=_answer_inventory, daemon=True, name="comcon-inventory").start()
+    except Exception:                      # no thread left: the next request tries again and answers this one too
+        with _inventory_lock:
+            _inventory_running = False
+        diag.exception("[Comcon] INVENTORY_REFRESH scan could not start")
+
+
+def _answer_inventory() -> None:
+    """Scan and answer until no request is waiting."""
+    global _inventory_running
+    try:
+        while True:
+            with _inventory_lock:
+                request_ids = _inventory_waiting[:]
+                _inventory_waiting.clear()
+                if not request_ids:
+                    _inventory_running = False
+                    return
+            inventory = _scan_inventory()
+            for request_id in request_ids:
+                try:
+                    ws_send({"type": "INVENTORY_REFRESH_RESULT", "request_id": request_id, **inventory})
+                except Exception:
+                    diag.exception("[Comcon] INVENTORY_REFRESH answer could not be sent")
+    except BaseException:                  # this thread ends: let the next request start a new one
+        with _inventory_lock:              # (not a finally: after the return above the flag may be a new thread's)
+            _inventory_running = False
+        raise
+
+
+def _scan_inventory() -> dict:
+    """This machine's nodes, models and free disk space. A part that fails is left empty, so the server always
+    gets its answer."""
+    nodes, models, free_disk = [], [], {}
+    try:
+        from ..core.telemetry import get_installed_nodes, get_installed_models
+        nodes = get_installed_nodes()
+        models = get_installed_models()
+    except Exception:
+        diag.exception("[Comcon] INVENTORY_REFRESH node/model scan failed")
+    try:
+        from ..power_tools import free_disk_by_folder
+        free_disk = free_disk_by_folder()
+    except Exception:
+        diag.exception("[Comcon] INVENTORY_REFRESH disk scan failed")
+    return {"nodes": nodes, "models": models, "free_disk": free_disk}
+
+
+# The settings the server sends. Each runs on the settings thread (connection/settings_thread.py), never on the
+# thread that reads the socket.
+
+def _apply_account_consent(enabled: bool) -> None:
+    """The account's analytics consent, under its OWN key (ACCOUNT_CONSENT_KEY), never over the local config key --
+    both must be true (core.config.telemetry_effectively_enabled), and the last received value survives a restart
+    without a connection."""
+    from ..core.config import ACCOUNT_CONSENT_KEY
+    save_config_field(ACCOUNT_CONSENT_KEY, enabled)
+    diag.debug("[Comcon] TELEMETRY_CONFIG received: telemetry_enabled=%s", enabled)
+
+
+def _apply_auto_restart(value: bool) -> None:
+    """(1) Persist to comcon_config.json (source of truth for the node). (2) Update comcon_supervisor.json so the
+    supervisor reads it on the next restart cycle. (3) Best-effort live push to supervisor IPC 127.0.0.1:17188."""
+    save_config_field("auto_restart_on_crash", value)
+    _supervisor_link.update_supervisor_json_field("auto_restart_on_crash", value)
+    _supervisor_link.push_ipc_update(value)
+    diag.debug("[Comcon] WORKER_SETTINGS_UPDATE: auto_restart_on_crash=%s", value)
+
+
+def _apply_boot_autostart(wanted: bool) -> None:
+    """The login entry that starts ComfyUI after a reboot: save the setting and install or remove the entry, then
+    report the real state, so the dashboard shows what is on this machine."""
+    from ..core import boot_autostart as _ba
+    try:
+        save_config_field("boot_autostart_enabled", wanted)
+        _ba.reapply(load_config())
+        diag.info("[Comcon] login entry setting applied: enabled=%s", wanted)
+    except Exception:
+        diag.exception("[Comcon] login entry setting could not be applied")
+    try:
+        ws_send({"type": "WORKER_SETTINGS_RESULT", "boot_autostart": _ba.hello_fact(load_config())})
+    except Exception:
+        diag.exception("[Comcon] WORKER_SETTINGS_RESULT could not be built")
+
+
+def _apply_llm_config(data: dict) -> None:
+    """The user's validated local LLM endpoint (host/port/model), so the LLM door dials the right address. Persisted
+    to comcon_config.json so a restart reads it back."""
+    llm_host = str(data.get("host") or "").strip()
+    llm_port = data.get("port")
+    llm_model = str(data.get("model") or "").strip()
+    # The server may only PICK a model server the owner allowed on this worker (2.3.89: llm_door).
+    from .llm_door import llm_host_allowed, plain_llm_host
+    plain = plain_llm_host(llm_host) if llm_host else None
+    if llm_host and (plain is None or not llm_host_allowed(plain, load_config())):
+        diag.error("[Comcon] COMI_LLM_CONFIG refused: %r is not a model server allowed on this "
+                   "computer (add it in the Comcon panel)", llm_host)
+        llm_host = ""
+    elif plain:
+        llm_host = plain
+    if llm_host and llm_port is not None:
+        save_config_field("llm_host", llm_host)
+        save_config_field("llm_port", int(llm_port))
+    if llm_model:
+        save_config_field("llm_model", llm_model)
+    diag.info("[Comcon] COMI_LLM_CONFIG: host=%s port=%s model=%s", llm_host, llm_port, llm_model)
 
 
 def _handle_message(ws, raw: str, parsed=None) -> None:
@@ -660,6 +756,9 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
         # thread before the pool picks it up, so an LLM_CANCEL right behind this
         # frame always finds it.
         begin_llm_request(request_id)
+        # The server sends the model server's address (COMI_LLM_CONFIG) right before a request: the forward must
+        # not dial the address from before, so it waits for the settings that came ahead of it.
+        settings_applied = settings_thread.last()
 
         def _forward_llm(request_id=request_id, method=method, path=path,
                          headers=headers, body_b64=body_b64, deadline=deadline):
@@ -667,6 +766,11 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
             # dict, so the only thing that can raise here is ws_send; guard it so a
             # send failure logs instead of dying silently in the pool.
             try:
+                if not settings_applied.wait(max(0.0, deadline - _time.monotonic())):
+                    diag.warning("[Comcon] LLM request %s not sent: the settings before it are still being saved",
+                                 request_id)
+                    _llm_send_or_enqueue(_llm_error_frame(request_id, 504, "LLM door deadline exceeded"))
+                    return
                 result = make_llm_request(
                     method, path, headers, body_b64, deadline=deadline,
                     request_id=request_id,
@@ -1260,17 +1364,8 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
         # The backend pushes the owner's
         # current analytics-consent state so a Settings/Privacy toggle reaches
         # this worker live, without waiting for the next reconnect handshake.
-        # Persisted under its OWN key
-        # (ACCOUNT_CONSENT_KEY), never over the local config key -- both
-        # must be true (core.config.telemetry_effectively_enabled), and the
-        # last received value survives a restart without a connection.
-        from ..core.config import ACCOUNT_CONSENT_KEY
         enabled = bool(data.get("telemetry_enabled", False))
-        try:
-            save_config_field(ACCOUNT_CONSENT_KEY, enabled)
-            diag.debug("[Comcon] TELEMETRY_CONFIG received: telemetry_enabled=%s", enabled)
-        except Exception:
-            diag.exception("[Comcon] TELEMETRY_CONFIG handler failed")
+        settings_thread.apply("TELEMETRY_CONFIG", _apply_account_consent, enabled)
         # The backend sends this right after HELLO_ACK on every connect. When
         # the ACCOUNT switch on comcon.run is off, ask once per process. The
         # line names that switch, so the node's own local flag never triggers it.
@@ -1281,72 +1376,22 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
     elif msg_type == "WORKER_SETTINGS_UPDATE":
         # Backend pushes worker-level settings so the
         # supervisor can honour the toggle without comcon-node being alive.
-        # (1) Persist to comcon_config.json (source of truth for the node).
-        # (2) Update comcon_supervisor.json so the supervisor reads it on the
-        #     next restart cycle.
-        # (3) Best-effort live push to supervisor IPC 127.0.0.1:17188.
         # Each setting is applied only when the frame carries it (the
         # login-entry switch sends only boot_autostart_enabled).
         if "auto_restart_on_crash" in data or "boot_autostart_enabled" not in data:
-            value = bool(data.get("auto_restart_on_crash", True))
-            try:
-                save_config_field("auto_restart_on_crash", value)
-                _supervisor_link.update_supervisor_json_field("auto_restart_on_crash", value)
-                _supervisor_link.push_ipc_update(value)
-                diag.debug("[Comcon] WORKER_SETTINGS_UPDATE: auto_restart_on_crash=%s", value)
-            except Exception:
-                diag.exception("[Comcon] WORKER_SETTINGS_UPDATE handler failed")
+            settings_thread.apply("auto_restart_on_crash", _apply_auto_restart,
+                                  bool(data.get("auto_restart_on_crash", True)))
         if "boot_autostart_enabled" in data:
-            # The login entry that starts ComfyUI after a reboot.
-            # Applied now (hook removed / installed), then the real state goes
-            # back so the dashboard shows what is on this machine.
-            from ..core import boot_autostart as _ba
-            try:
-                save_config_field("boot_autostart_enabled", data.get("boot_autostart_enabled") is True)
-                _ba.reapply(load_config())
-                diag.info("[Comcon] login entry setting applied: enabled=%s",
-                          data.get("boot_autostart_enabled") is True)
-            except Exception:
-                diag.exception("[Comcon] login entry setting could not be applied")
-            try:
-                ws_send({"type": "WORKER_SETTINGS_RESULT",
-                         "boot_autostart": _ba.hello_fact(load_config())})
-            except Exception:
-                diag.exception("[Comcon] WORKER_SETTINGS_RESULT could not be built")
+            settings_thread.apply("boot_autostart_enabled", _apply_boot_autostart,
+                                  data.get("boot_autostart_enabled") is True)
 
     elif msg_type == "COMI_LLM_CONFIG":
-        # Backend pushes the user's validated local LLM endpoint config
-        # (host/port/model) so the LLM door dials the right address. Persisted
-        # to comcon_config.json via save_config_field so a restart reads it back.
-        try:
-            llm_host = str(data.get("host") or "").strip()
-            llm_port = data.get("port")
-            llm_model = str(data.get("model") or "").strip()
-            # The server may only PICK a model server the owner allowed on this worker (2.3.89: llm_door).
-            from .llm_door import llm_host_allowed, plain_llm_host
-            plain = plain_llm_host(llm_host) if llm_host else None
-            if llm_host and (plain is None or not llm_host_allowed(plain, load_config())):
-                diag.error("[Comcon] COMI_LLM_CONFIG refused: %r is not a model server allowed on this "
-                           "computer (add it in the Comcon panel)", llm_host)
-                llm_host = ""
-            elif plain:
-                llm_host = plain
-            if llm_host and llm_port is not None:
-                save_config_field("llm_host", llm_host)
-                save_config_field("llm_port", int(llm_port))
-            if llm_model:
-                save_config_field("llm_model", llm_model)
-            diag.info(
-                "[Comcon] COMI_LLM_CONFIG: host=%s port=%s model=%s",
-                llm_host, llm_port, llm_model,
-            )
-        except Exception:
-            diag.exception("[Comcon] COMI_LLM_CONFIG handler failed")
+        # An LLM_REQUEST behind this frame waits until it is saved (see there).
+        settings_thread.apply("COMI_LLM_CONFIG", _apply_llm_config, data)
 
     elif msg_type == "INVENTORY_REFRESH":
         # Off this thread: a scan of a large or slow models folder must not hold up a Stop.
-        threading.Thread(target=_send_inventory, args=(data.get("request_id"),),
-                         daemon=True, name="comcon-inventory").start()
+        _request_inventory(data.get("request_id"))
 
     elif msg_type == "POWERTOOL_DOWNLOAD":
         # Authorized model download (RCE surface). Trust ONLY the fields in the approved

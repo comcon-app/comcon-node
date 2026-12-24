@@ -25,7 +25,7 @@
 import { app } from "../../scripts/app.js";
 import { comconLog } from "./comcon_log.js";
 import { DEFAULT_DASHBOARD_ORIGIN } from "./dashboard_origin.js";
-import { signInStep, waitForSignIn } from "./pair_state.js";
+import { mustSignInAgain, signInStep, waitForSignIn } from "./pair_state.js";
 
 // ---------------------------------------------------------------------------
 // Comcon C-mark logo — official favicon path, steel-blue gradient fill
@@ -69,6 +69,7 @@ let _injected        = false;
 let _telemetryEnabled = true;  // default, updated from status
 let _statusInterval  = null;   // setInterval handle for fetchStatus polling
 let _welcomeShown    = false;  // prevent repeat auto-open per page load
+let _reloginRequired = false;  // the server asked this worker to sign in again (status relogin_required, pair/state relogin)
 let _paired          = null;   // 2.3.89: null = unknown, false = /comcon/status answered 401 (pairing_required)
 
 // 2.3.89 pairing + model-server words (approved 2026-12-03).
@@ -143,6 +144,7 @@ async function fetchStatus() {
                 const ps = await fetch("/comcon/pair/state").then(r2 => r2.json());
                 _workerLinked = ps.linked === true;
                 _connected = typeof ps.connected === "boolean" ? ps.connected : null;
+                _reloginRequired = ps.relogin === true;
             } catch (_) {
                 if (_workerLinked === null) _workerLinked = false;
                 _connected = null;
@@ -184,6 +186,7 @@ async function fetchStatus() {
         _connectionDetail = d.connection_detail || "";
         _updateAvailable = d.update_available || false;
         _loggedIn        = d.logged_in        || false;
+        _reloginRequired = d.relogin_required === true;
         if (d.telemetry_enabled !== undefined) _telemetryEnabled = d.telemetry_enabled;
         if (d.boot_autostart) _bootAutostart = d.boot_autostart;
         // Toggle brand dot badge on sidebar icon
@@ -848,6 +851,7 @@ async function _unpairedState() {
         const step = signInStep(ps);             // the one reading of this browser's sign-in step (pair_state.js)
         if (step === "pair") return STATE_PAIR;  // step 2.5: the code before the Link click
         if (step === "link") { _relink = ps.relink === true; return STATE_LINK; }
+        if (mustSignInAgain(ps.linked ? STATE_LINKED : null, ps.relogin)) return STATE_EXPIRED;
         if (ps.linked) return STATE_LINKED;      // linked worker, this browser has no session: no Sign out here
     } catch (_) { /* the sign-in */ }
     return STATE_WELCOME;
@@ -1490,7 +1494,10 @@ app.registerExtension({
         await fetchStatus();
 
         // Refresh dashboard URL every 10 s (handles config changes without restart)
-        _statusInterval = setInterval(fetchStatus, 10_000);
+        _statusInterval = setInterval(async () => {
+            await fetchStatus();
+            if (_overlayEl && mustSignInAgain(_currentState, _reloginRequired)) renderOverlayState(STATE_EXPIRED);
+        }, 10_000);
 
         // Clean up poll interval and panel if the ComfyUI tab is closed
         window.addEventListener("beforeunload", () => {
