@@ -35,6 +35,7 @@ from ..core.state import (
 )
 from ..core.config import drop_retired_fields, load_config, save_config_field, save_config_fields
 from ..core import supervisor_link as _supervisor_link
+from ..core.comfy_http import comfy_url
 from ..core.redact import redact
 from ..core.utils import get_comfyui_port, set_cached_tier
 from ..core import state
@@ -285,8 +286,7 @@ def _emit_cancel_summary() -> None:
 
 def _read_comfy_queue(port: int) -> dict:
     """GET ComfyUI /queue. Raises on any read failure -- the caller fails CLOSED."""
-    url = "http://127.0.0.1:%d/queue" % (int(port),)
-    with urllib.request.urlopen(url, timeout=5) as resp:
+    with urllib.request.urlopen(comfy_url("/queue", port), timeout=5) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -388,7 +388,7 @@ def _interrupt_and_finalize(jid: str) -> None:
         port = get_comfyui_port()
         if _is_executing_prompt(jid, port):
             req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/interrupt",
+                comfy_url("/interrupt", port),
                 data=b"",
                 method="POST",
             )
@@ -488,6 +488,34 @@ def _file_identity_time(st) -> float:
     if isinstance(created, (int, float)):
         newest = max(newest, float(created))
     return newest
+
+
+_inventory_lock = threading.Lock()         # one scan at a time
+
+
+def _send_inventory(request_id) -> None:
+    """Scan this machine's nodes, models and free disk space, and answer with the ``request_id`` of the
+    INVENTORY_REFRESH that asked. A part that fails is sent empty, so the server always gets its answer."""
+    nodes, models, free_disk = [], [], {}
+    with _inventory_lock:
+        try:
+            from ..core.telemetry import get_installed_nodes, get_installed_models
+            nodes = get_installed_nodes()
+            models = get_installed_models()
+        except Exception:
+            diag.exception("[Comcon] INVENTORY_REFRESH node/model scan failed")
+        try:
+            from ..power_tools import free_disk_by_folder
+            free_disk = free_disk_by_folder()
+        except Exception:
+            diag.exception("[Comcon] INVENTORY_REFRESH disk scan failed")
+    ws_send({
+        "type": "INVENTORY_REFRESH_RESULT",
+        "request_id": request_id,
+        "nodes": nodes,
+        "models": models,
+        "free_disk": free_disk,
+    })
 
 
 def _handle_message(ws, raw: str, parsed=None) -> None:
@@ -1316,35 +1344,9 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
             diag.exception("[Comcon] COMI_LLM_CONFIG handler failed")
 
     elif msg_type == "INVENTORY_REFRESH":
-        # On-demand inventory rescan. The backend correlates the
-        # reply by echoing the request_id it sent (mirrors the HTTP_RESPONSE /
-        # PONG request/response pattern in core.live_sessions). We reply with
-        # INVENTORY_REFRESH_RESULT carrying the same request_id so the pending
-        # backend future resolves against the right request. Every scan helper
-        # is already fail-safe (returns [] or all-None on error), so this
-        # handler never raises into the dispatch loop.
-        request_id = data.get("request_id")
-        nodes = []
-        models = []
-        free_disk = {}
-        try:
-            from ..core.telemetry import get_installed_nodes, get_installed_models
-            nodes = get_installed_nodes()
-            models = get_installed_models()
-        except Exception:
-            diag.exception("[Comcon] INVENTORY_REFRESH node/model scan failed")
-        try:
-            from ..power_tools import free_disk_by_folder
-            free_disk = free_disk_by_folder()
-        except Exception:
-            diag.exception("[Comcon] INVENTORY_REFRESH disk scan failed")
-        ws_send({
-            "type": "INVENTORY_REFRESH_RESULT",
-            "request_id": request_id,
-            "nodes": nodes,
-            "models": models,
-            "free_disk": free_disk,
-        })
+        # Off this thread: a scan of a large or slow models folder must not hold up a Stop.
+        threading.Thread(target=_send_inventory, args=(data.get("request_id"),),
+                         daemon=True, name="comcon-inventory").start()
 
     elif msg_type == "POWERTOOL_DOWNLOAD":
         # Authorized model download (RCE surface). Trust ONLY the fields in the approved

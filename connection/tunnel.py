@@ -11,6 +11,7 @@ import base64
 import contextlib
 import json
 import logging
+import re
 import urllib.request
 import urllib.error
 
@@ -18,6 +19,7 @@ from ..core.state import (
     diag, ALLOWED_PATH_RE, BLOCKED_PATH_RE, TUNNEL_ORIGIN_HEADER, TUNNEL_ORIGIN_SECRET,
     tunnel_path_denied,
 )
+from ..core.comfy_http import api_path
 from ..core.backends import get_httpx_module, HTTP_BACKEND
 from ..core.utils import get_comfyui_port
 
@@ -192,6 +194,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_VIEW = re.compile(r"/view(\?|\Z)")
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
@@ -211,7 +214,8 @@ def make_http_request(method: str, path: str, headers: dict, body_b64: str,
     """
     budget = coerce_tunnel_timeout_s(timeout_s)
     port = get_comfyui_port()
-    url = f"http://127.0.0.1:{port}{path}"
+    # The service sends /view without /api and older nodes need it that way, so the address changes only here.
+    url = f"http://127.0.0.1:{port}{api_path(path) if _VIEW.match(path) else path}"
 
     body_bytes = base64.b64decode(body_b64) if body_b64 else b""
 

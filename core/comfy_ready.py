@@ -30,6 +30,7 @@ import urllib.error
 import urllib.request
 from typing import Callable, Optional
 
+from .comfy_http import comfy_url
 from .state import diag
 from .utils import get_comfyui_port
 
@@ -63,7 +64,7 @@ _latch_lock = threading.Lock()
 def _probe(port: int, timeout: float) -> bool:
     """One GET /system_stats. True only on HTTP 200. Never raises."""
     try:
-        req = urllib.request.Request(f"http://127.0.0.1:{port}/system_stats", method="GET")
+        req = urllib.request.Request(comfy_url("/system_stats", port), method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status == 200
     except urllib.error.HTTPError as exc:

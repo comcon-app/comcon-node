@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 from typing import Callable
 
@@ -66,12 +67,18 @@ def take_over(owner_pid, *, push_stop: Callable[[], bool], owner_alive: Callable
 
 def rendering_now(port, timeout: float = 2.0, urlopen=urllib.request.urlopen) -> bool:
     """A job on the owner, per ComfyUI's own /queue. A hung owner answers nothing:
-    not rendering, so the take-over can end it."""
-    try:
-        with urlopen("http://127.0.0.1:%d/queue" % int(port), timeout=timeout) as r:
-            return bool(json.loads(r.read() or b"{}").get("queue_running"))
-    except Exception:
-        return False
+    not rendering, so the take-over can end it. It may be another version than this one, and its
+    routes cannot be seen from here (core/comfy_http.py), so a 404 is asked again the old way."""
+    for path in ("/api/queue", "/queue"):
+        try:
+            with urlopen("http://127.0.0.1:%d%s" % (int(port), path), timeout=timeout) as r:
+                return bool(json.loads(r.read() or b"{}").get("queue_running"))
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                return False
+        except Exception:
+            return False
+    return False
 
 
 def key_within(seconds: float, stdin=None) -> bool:

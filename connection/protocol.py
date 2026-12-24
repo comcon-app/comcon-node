@@ -285,6 +285,12 @@ VIDEO_JOIN_ERROR_CODES = frozenset({
     "not_found", "outside_allowed", "decode_failed", "too_long", "too_large",
     "timeout", "cancelled", "av_missing", "encode_failed", "unexpected_error",
 })
+# Why the node could not prepare a job's files (jobs/media_prep.py). The job fails
+# with error "media_prep:<code>"; sound_too_long adds ":<needed>:<allowed>:<unit>".
+MEDIA_PREP_ERROR_CODES = frozenset({
+    "not_found", "outside_allowed", "no_sound", "decode_failed", "sound_too_long",
+    "too_large", "av_missing", "unexpected_error",
+})
 
 # --- close codes the backend uses on the control WS -------------------------
 # node: what comcon-node/connection/websocket.py does on that code.

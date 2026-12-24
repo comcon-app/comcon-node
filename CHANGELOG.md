@@ -1,6 +1,16 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.107] - 2026-12-23
+### Added
+- Clips and sound can follow each other from step to step. When Comcon asks for it, the node copies a clip that is already on this PC into ComfyUI's input folder, saves the sound of a video there as a wav, and sets a workflow's length so the video covers its sound. It reads only files in the output, temp and input folders and never downloads anything. A step that cannot be done fails the job with a clear reason instead of rendering the wrong file, and the files made for a job that fails or is stopped before its render are removed again.
+- Before such a step the node can ask ComfyUI to unload the models of the job before it, when the new job uses different ones and ComfyUI has nothing running or waiting.
+### Fixed
+- ComfyUI 0.50.0 prints a warning for every address the node used without `/api` in front, because ComfyUI plans to remove those. The node now uses the `/api` addresses, so the warnings are gone and jobs, Stop and media keep working after the removal. On a ComfyUI from before June 2024, which has only the old addresses, the node keeps using those.
+- Stop no longer waits while the node scans your nodes, models and disk space for the dashboard.
+- The README no longer lists macOS next to Windows and Linux: the node has not been tested on a Mac yet. It may work, and nothing in the node changed for it.
+- A job you stopped more than 30 seconds before it ended no longer reports a result, neither directly nor in the later re-send.
+
 ## [2.3.106] - 2026-12-22
 ### Fixed
 - A model file you add to ComfyUI's diffusion_models or unet folder (LTX, Wan, MiniMax, GGUF builds) now shows up in Comcon within about a minute, like checkpoints and LoRAs do. Before, it took up to about 14 minutes.

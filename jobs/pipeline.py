@@ -41,10 +41,12 @@ from ..core.stats import (
 )
 from ..core import state
 from ..storage import _now
-from ..storage.jobs import save_local_job, update_local_job
+from ..storage.jobs import mark_job_synced, save_local_job, update_local_job
 from ..core import comfy_ready
+from ..core.comfy_http import comfy_url
 from . import render_start
 from . import preview_frames
+from . import memory_release
 from .metadata import _extract_ksamplers, _embed_metadata_in_outputs
 from .fetch import poll_fetch_job, poll_post_result
 from . import error_codes
@@ -131,8 +133,8 @@ _chain_resume_pending: set[str] = set()
 # to comfy_ready.JOB_READY_WAIT_S before its /prompt POST; a cancel that lands
 # during that wait must still be honoured when the wait ends, long after the
 # 30 s window above has expired. Separate from _recent_cancellations on
-# purpose: that registry's TTL is load-bearing for _is_cancelled (the
-# completion handler's skip of the result POST).
+# purpose. The completion handler reads this one too: a render often outlives
+# the 30 s window.
 _cancel_requested: dict[str, float] = {}
 _CANCEL_LEDGER_MAX = 1024
 
@@ -247,6 +249,15 @@ def _cancel_was_requested(job_id: str) -> bool:
         return str(job_id) in _cancel_requested
 
 
+def _never_resend(job_id) -> None:
+    """The result of a cancelled job stays here: without this mark the re-send queue
+    (sync.py) would post what the completion handler just skipped."""
+    try:
+        mark_job_synced(str(job_id))
+    except Exception as e:
+        diag.warning("[Comcon-Monitor] Could not close cancelled job %s locally: %s", job_id, e)
+
+
 def _abandon_before_render(job_id, server_url, worker_token) -> None:
     """A cancelled job that never reached ComfyUI: record it locally and move on.
 
@@ -259,6 +270,23 @@ def _abandon_before_render(job_id, server_url, worker_token) -> None:
     except Exception as e:
         diag.debug("[Comcon] Failed to persist pre-render cancel for job %s: %s", job_id, e)
     render_start.pop_render_start_delay(str(job_id))
+    _chain_next_job(server_url, worker_token, job_id)
+
+
+def _fail_before_render(job_id, server_url, worker_token, error: str, code: str) -> None:
+    """A job that failed before ComfyUI got it: store it, report it, move on."""
+    diag.warning("[Comcon] Job %s failed before its render: %s", job_id, error)
+    try:
+        record_error(error)
+    except Exception as e:
+        diag.debug("[Comcon] Failed to record error metric for job %s: %s", job_id, e)
+    try:
+        update_local_job(str(job_id), status="failed", result_status="failed",
+                         error_message=error, completed_at=_now())
+    except Exception as e:
+        diag.warning("[Comcon] Failed to persist local failure for job %s: %s", job_id, e)
+    poll_post_result(server_url, worker_token, job_id, status="failed",
+                     result_json=json.dumps({"error": error, "error_code": code}))
     _chain_next_job(server_url, worker_token, job_id)
 
 
@@ -627,7 +655,7 @@ def monitor_comfyui_ws(
                 break
             # Fallback: poll ComfyUI history
             try:
-                hist_url = f"http://127.0.0.1:{port}/history/{prompt_id}"
+                hist_url = comfy_url(f"/history/{prompt_id}", port)
                 with urllib.request.urlopen(hist_url, timeout=5) as hr:
                     hist = json.loads(hr.read().decode("utf-8"))
                     if prompt_id in hist:
@@ -659,7 +687,7 @@ def monitor_comfyui_ws(
             diag.debug("[Comcon-Monitor] WS close failed for job %s: %s", job_id, e)
     except ImportError:
         diag.debug("[Comcon-Monitor] websocket-client not available, skipping WS monitor")
-        poll_history_for_completion(prompt_id, job_id, server_url, worker_token)
+        poll_history_for_completion(prompt_id, job_id, server_url, worker_token, _job_meta=_job_meta)
         _chain_next_job(server_url, worker_token, job_id)
         return
 
@@ -673,7 +701,7 @@ def monitor_comfyui_ws(
             if _hist_retry > 0:
                 time.sleep(2)
             try:
-                hist_url = f"http://127.0.0.1:{port}/history/{prompt_id}"
+                hist_url = comfy_url(f"/history/{prompt_id}", port)
                 with urllib.request.urlopen(hist_url, timeout=10) as hr:
                     hist = json.loads(hr.read().decode("utf-8"))
                     if prompt_id in hist:
@@ -719,6 +747,8 @@ def monitor_comfyui_ws(
         except Exception as e:
             diag.debug("[Comcon-Monitor] generation count failed for job %s: %s", job_id, e)
 
+    _facts, _facts_col = _facts_of_finished_job(_job_meta, output_files)
+
     # Persist result locally before attempting to send to backend
     if error_msg:
         try:
@@ -728,6 +758,7 @@ def monitor_comfyui_ws(
                 result_status="failed",
                 error_message=error_msg[0],
                 completed_at=_now(),
+                **_facts_col,
             )
         except Exception as e:
             diag.warning("[Comcon-Monitor] Failed to persist local failure for job %s: %s", job_id, e)
@@ -736,17 +767,18 @@ def monitor_comfyui_ws(
                 record_error(error_msg[0])
             except Exception as e:
                 diag.debug("[Comcon-Monitor] Failed to record error metric for job %s: %s", job_id, e)
-        if _is_cancelled(str(job_id)):
+        if _cancel_was_requested(str(job_id)):
             diag.info(
                 "[Comcon] Job %s was cancelled locally; skipping result POST", job_id,
             )
+            _never_resend(job_id)
         else:
             poll_post_result(
                 server_url, worker_token, job_id,
                 status="failed",
                 # `error` stays a plain string (exception_message); node_id/
                 # node_type/traceback ride along as siblings when present.
-                result_json=json.dumps({"error": error_msg[0], **error_detail}),
+                result_json=json.dumps({"error": error_msg[0], **error_detail, **_facts}),
             )
     else:
         # Extract KSampler params from workflow (before embedding — needed for both)
@@ -772,13 +804,15 @@ def monitor_comfyui_ws(
                 output_paths=json.dumps(output_filenames),
                 output_files=json.dumps(output_files) if output_files else None,
                 completed_at=_now(),
+                **_facts_col,
             )
         except Exception as e:
             diag.warning("[Comcon-Monitor] Failed to persist local completion for job %s: %s", job_id, e)
-        if _is_cancelled(str(job_id)):
+        if _cancel_was_requested(str(job_id)):
             diag.info(
                 "[Comcon] Job %s was cancelled locally; skipping result POST", job_id,
             )
+            _never_resend(job_id)
         else:
             poll_post_result(
                 server_url, worker_token, job_id,
@@ -787,6 +821,7 @@ def monitor_comfyui_ws(
                     "output_paths": output_filenames,
                     "output_files": output_files,
                     "ksamplers": _ksamplers,
+                    **_facts,
                 }),
             )
 
@@ -801,18 +836,34 @@ def monitor_comfyui_ws(
     _chain_next_job(server_url, worker_token, job_id)
 
 
+def _facts_of_finished_job(job_meta: Optional[dict], output_files: list) -> "tuple[dict, dict]":
+    """What the preparation measured, plus the clip this render made (only for a job
+    whose length followed its sound: the server compares the two). Returned twice:
+    for the result POST, and as the local row's column, so a result that is sent
+    again after an outage still has them. Both empty for an ordinary job."""
+    facts = dict((job_meta or {}).get("result_facts") or {})
+    if not facts:
+        return {}, {}
+    from . import media_prep  # lazy, like every module only a prepared job needs
+    if output_files and "length_used" in facts:
+        facts["clip_s"] = media_prep.clip_seconds(output_files)
+    facts = media_prep.result_facts(facts)
+    return facts, {"result_facts": json.dumps(facts)}
+
+
 def poll_history_for_completion(
     prompt_id: str,
     job_id: str,
     server_url: str,
     worker_token: str,
     max_wait: int = 300,
+    _job_meta: Optional[dict] = None,
 ) -> None:
     """Fallback: poll ComfyUI /history/{prompt_id} until execution appears."""
     port = get_comfyui_port()
     for _ in range(max_wait // 3):
         try:
-            url = f"http://127.0.0.1:{port}/history/{prompt_id}"
+            url = comfy_url(f"/history/{prompt_id}", port)
             with urllib.request.urlopen(url, timeout=5) as r:
                 hist = json.loads(r.read().decode("utf-8"))
                 if prompt_id in hist:
@@ -821,6 +872,7 @@ def poll_history_for_completion(
                     filenames = [f["filename"] for f in files_meta]
                     status = entry.get("status", {})
                     if status.get("completed"):
+                        _facts, _facts_col = _facts_of_finished_job(_job_meta, files_meta)
                         # Persist result locally before sending
                         try:
                             update_local_job(
@@ -830,13 +882,14 @@ def poll_history_for_completion(
                                 output_paths=json.dumps(filenames),
                                 output_files=json.dumps(files_meta) if files_meta else None,
                                 completed_at=_now(),
+                                **_facts_col,
                             )
                         except Exception as e:
                             diag.warning("[Comcon-Monitor] Failed to persist local completion for job %s: %s", job_id, e)
                         poll_post_result(
                             server_url, worker_token, job_id,
                             status="completed",
-                            result_json=json.dumps({"output_paths": filenames, "output_files": files_meta}),
+                            result_json=json.dumps({"output_paths": filenames, "output_files": files_meta, **_facts}),
                         )
                         return
         except Exception as exc:
@@ -1192,6 +1245,7 @@ def _execute_job_body(job: dict, server_url: str, worker_token: str) -> bool:
     workflow_data = job.get("workflow")
     node_overrides = job.get("node_overrides") or {}
     prompt_id = None
+    _created: list = []   # input files made for this job (media_prep), removed if it cannot render
 
     if not workflow_data:
         wf_json = job.get("workflow_snapshot") or job.get("workflow_json", "")
@@ -1342,6 +1396,31 @@ def _execute_job_body(job: dict, server_url: str, worker_token: str) -> bool:
                 _abandon_before_render(job_id, server_url, worker_token)
                 return
 
+            # Files and length first (MV-1), only when the server sent either key; an
+            # empty media_prep means "no files, but this is a step of a movie run", so
+            # the memory release still applies. Copying a clip takes a while, so the
+            # cancel is checked again afterwards.
+            _facts: dict = {}
+            if job.get("media_prep") is not None or job.get("length_rule") is not None:
+                from . import media_prep
+                try:
+                    workflow_data, _facts = media_prep.run(
+                        str(job_id), workflow_data, job.get("media_prep"), job.get("length_rule"),
+                        lambda: _cancel_was_requested(str(job_id)), _created,
+                    )
+                    if memory_release.release_if_needed(workflow_data, port):
+                        _facts["memory_freed"] = True
+                except media_prep.PrepCancelled:
+                    pass  # the check below ends the job
+                except media_prep.MediaPrepError as exc:
+                    media_prep.remove_created(_created)
+                    _fail_before_render(job_id, server_url, worker_token, exc.wire, exc.code)
+                    return
+                if _cancel_was_requested(str(job_id)):
+                    media_prep.remove_created(_created)
+                    _abandon_before_render(job_id, server_url, worker_token)
+                    return
+
             _prompt_body = {"prompt": workflow_data, "client_id": comfy_client_id}
             # RUN-LATENCY G: ask for sampler previews for this prompt (only when
             # the user's ComfyUI has none on; preview_frames.prompt_extra_data).
@@ -1350,7 +1429,7 @@ def _execute_job_body(job: dict, server_url: str, worker_token: str) -> bool:
                 _prompt_body["extra_data"] = _extra
             payload = json.dumps(_prompt_body).encode("utf-8")
             req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/prompt",
+                comfy_url("/prompt", port),
                 data=payload,
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -1360,6 +1439,7 @@ def _execute_job_body(job: dict, server_url: str, worker_token: str) -> bool:
                 prompt_id = resp.get("prompt_id")
                 # The ONE "render started" mark (reported as advisory telemetry).
                 render_start.mark_render_started(str(job_id))
+                memory_release.note_ran(workflow_data)
                 diag.info("[Comcon] Queued prompt %s for job %s", prompt_id, job_id)
                 # Persist prompt_id locally
                 try:
@@ -1371,6 +1451,11 @@ def _execute_job_body(job: dict, server_url: str, worker_token: str) -> bool:
                 except Exception as e:
                     diag.debug("[Comcon] Failed to persist prompt_id for job %s: %s", job_id, e)
         except urllib.error.HTTPError as exc:
+            # ComfyUI refused the prompt, so nothing will open the job's prepared files.
+            # A 5xx or a lost answer (below) leaves them: the render may still have started.
+            if _created and exc.code < 500:
+                from . import media_prep
+                media_prep.remove_created(_created)
             # Capture the response body for detailed error info
             error_body = ""
             try:
@@ -1454,6 +1539,7 @@ def _execute_job_body(job: dict, server_url: str, worker_token: str) -> bool:
                 "workflow_name": job.get("workflow_name", ""),
                 "batch_label": job.get("batch_label", ""),
                 "created_at": job.get("created_at", ""),
+                "result_facts": _facts,
                 "workflow": workflow_data,  # full API-format workflow for KSampler extraction + PNG embed
             }
             mon_thread = threading.Thread(

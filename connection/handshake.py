@@ -32,6 +32,7 @@ from ..core import state
 from ..core.worker_headers import worker_auth_headers
 from ..core import version_compat
 from ..core import comfy_ready
+from ..core.comfy_http import api_path, comfy_url
 
 # How long the first WORKER_HELLO waits for ComfyUI to answer before it is sent
 # without GPU/version and completed later (the WS must not wait on other nodes).
@@ -129,7 +130,7 @@ def detect_gpu(comfyui_url: str, max_attempts: int = 5, delay: float = 2.0) -> s
     import re as _re
     for _attempt in range(max_attempts):
         try:
-            _resp = urllib.request.urlopen(comfyui_url + "/system_stats", timeout=5)
+            _resp = urllib.request.urlopen(comfyui_url + api_path("/system_stats"), timeout=5)
             stats = json.loads(_resp.read())
             devices = stats.get("devices", [])
             if devices:
@@ -191,7 +192,7 @@ def detect_gpu_set(comfyui_url: str) -> list:
     """
     import re as _re
     try:
-        _resp = urllib.request.urlopen(comfyui_url + "/system_stats", timeout=5)
+        _resp = urllib.request.urlopen(comfyui_url + api_path("/system_stats"), timeout=5)
         stats = json.loads(_resp.read())
         names = []
         for _dev in (stats.get("devices") or []):
@@ -594,7 +595,7 @@ def sync_object_info(
     for _attempt in range(3):
         try:
             port = get_comfyui_port()
-            url = f"http://127.0.0.1:{port}/object_info"
+            url = comfy_url("/object_info", port)
             with urllib.request.urlopen(url, timeout=30) as resp:
                 oi = json.loads(resp.read().decode("utf-8"))
 

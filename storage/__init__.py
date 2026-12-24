@@ -144,7 +144,8 @@ def init_db(db_path: Optional[str] = None) -> None:
                 # A transport failure
                 # (backend unreachable) does not burn retry_count; it is
                 # counted here and drives a time-based backoff instead.
-                for _col in ("transport_failures INTEGER DEFAULT 0", "next_retry_at TEXT", "output_files TEXT"):
+                for _col in ("transport_failures INTEGER DEFAULT 0", "next_retry_at TEXT", "output_files TEXT",
+                             "result_facts TEXT"):
                     try:
                         conn.execute("ALTER TABLE local_jobs ADD COLUMN " + _col)
                     except sqlite3.OperationalError as _alt_exc:

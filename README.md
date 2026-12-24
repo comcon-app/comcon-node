@@ -12,7 +12,7 @@ Run your own ComfyUI from any browser or phone. No port forwarding.
 
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-1e6ff5)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-1e6ff5)
-![Windows | Linux | macOS](https://img.shields.io/badge/Windows%20%7C%20Linux%20%7C%20macOS-1e6ff5)
+![Windows | Linux](https://img.shields.io/badge/Windows%20%7C%20Linux-1e6ff5)
 
 [**Get started**](https://comcon.run) &nbsp;·&nbsp; 14-day free trial, no credit card
 
@@ -85,6 +85,8 @@ Some features need a paid plan; see [pricing](https://comcon.run/pricing).
 ## Quick start
 
 **1. Install the node** (tested on ComfyUI 0.18.1 and 0.20.1, other versions are not tested yet; needs Python 3.10 or newer)
+
+Not tested on macOS yet. It may work.
 
 **For the git way you need git** (Windows: [git-scm.com](https://git-scm.com/downloads)). On Ubuntu or Debian: `sudo apt install git python3-venv` (`python3-venv` is for ComfyUI's virtual environment).
 
@@ -171,7 +173,7 @@ Everything below is what the code does. If you find a difference, please report 
 - When ComfyUI is started without a terminal, a read-only window shows its output.
 - The node does not change ComfyUI's own security settings (its origin check and page-framing rule stay as ComfyUI sets them).
 - In the Comcon data folder: the environment variables ComfyUI needs to start again, only names on a fixed list and never one that looks like a secret (`comcon_supervisor.json`, readable only by you; the list is in `runtime/launch_env.py`), the small script the login entry runs (`comcon_boot_hook.py`), the pairing code when one was asked for (`comcon-pairing-code.txt`, removed once a browser pairs) and the linked browsers (`comcon_pair_sessions.json`, only a hash of each, readable only by you).
-- Files: the Comcon data folder (settings, sign-in, a local job database, logs up to 3 MB, state files). The images Comcon jobs save get a `comcon` text entry with the job details and workflow, like ComfyUI's own workflow entry.
+- Files: the Comcon data folder (settings, sign-in, a local job database, logs up to 3 MB, state files). The images Comcon jobs save get a `comcon` text entry with the job details and workflow, like ComfyUI's own workflow entry. When one step of a movie run uses the clip or sound of an earlier step, the node puts a copy (`comcon_<job>_<node>.<ext>`) in ComfyUI's input folder; it stays there after the render, like any other input. Between two such steps the node may ask ComfyUI to unload its models.
 
 </details>
 

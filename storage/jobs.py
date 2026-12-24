@@ -66,12 +66,12 @@ def update_local_job(job_id: str, **kwargs) -> None:
     """Update specific columns on a local job record.
 
     Supported kwargs: status, comfyui_prompt_id, result_status,
-    output_paths, output_files (JSON text), error_message, completed_at, retry_count, last_retry_at.
+    output_paths, output_files (JSON text), result_facts (JSON text), error_message, completed_at, retry_count, last_retry_at.
     """
     allowed = {
         "status", "comfyui_prompt_id", "result_status",
         "output_paths", "error_message", "completed_at",
-        "retry_count", "last_retry_at", "output_files",
+        "retry_count", "last_retry_at", "output_files", "result_facts",
     }
     updates = {k: v for k, v in kwargs.items() if k in allowed}
     if not updates:
@@ -141,7 +141,7 @@ def get_unsynced_jobs(limit: int = 10, now: "datetime | None" = None) -> list[di
         try:
             cursor = conn.execute(
                 """SELECT job_id, server_url, result_status, output_paths,
-                          output_files, error_message, retry_count,
+                          output_files, result_facts, error_message, retry_count,
                           COALESCE(transport_failures, 0) AS transport_failures
                    FROM local_jobs
                    WHERE synced_at IS NULL

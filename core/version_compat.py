@@ -58,6 +58,15 @@ def _readiness():
         return None, None
 
 
+def _api_path(path: str) -> str:
+    """core.comfy_http's answer; loaded STANDALONE there is no ComfyUI to ask, so today's form."""
+    try:
+        from .comfy_http import api_path
+    except ImportError:
+        return "/api" + path
+    return api_path(path)
+
+
 class ComfyUIGeneration(Enum):
     """Major ComfyUI version generations."""
     UNKNOWN = "unknown"
@@ -317,7 +326,7 @@ def _query_system_stats(base_url: str) -> Optional[VersionInfo]:
     """Query /system_stats and parse version info."""
     try:
         req = urllib.request.Request(
-            f"{base_url}/system_stats",
+            base_url + _api_path("/system_stats"),
             method="GET",
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -397,17 +406,6 @@ def _parse_system_stats(data: dict) -> VersionInfo:
         raw_system_stats=data,
         detected_at=time.time(),
     )
-
-
-def _probe_object_info(base_url: str) -> bool:
-    """Check if /object_info responds — confirms ComfyUI is running."""
-    try:
-        req = urllib.request.Request(f"{base_url}/object_info", method="GET")
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status == 200
-    except Exception as exc:
-        diag.debug("[Comcon-Version] /object_info probe failed: %s", exc)
-        return False
 
 
 def _generation_from_version_string(version: str) -> ComfyUIGeneration:

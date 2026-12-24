@@ -254,6 +254,8 @@ def poll_post_result(
         payload["node_type"] = node_type
     if traceback is not None:
         payload["traceback"] = traceback
+    from .media_prep import result_facts as _result_facts
+    payload.update(_result_facts(parsed))
     # How long the job waited between claim and the /prompt POST
     # (monotonic, node-measured). ADVISORY: the backend logs it and never
     # subtracts it from billing. Peeked here, dropped once the result is delivered.

@@ -23,6 +23,7 @@ from ..core.state import diag
 from ..core.backends import get_httpx_module, HTTP_BACKEND
 from ..core import state
 from ..core.worker_headers import worker_auth_headers
+from .media_prep import result_facts
 from ..storage.jobs import (
     RESULT_SYNC_MAX_ATTEMPTS,
     cleanup_old_jobs,
@@ -157,9 +158,10 @@ class ResultSyncQueue:
                 except (json.JSONDecodeError, TypeError):
                     output_files = None
 
+            facts = result_facts(job.get("result_facts"))
             outcome = self._post_result(
                 server_url, job_id, result_status, output_paths, error_message,
-                output_files=output_files,
+                output_files=output_files, **({"facts": facts} if facts else {}),
             )
 
             if outcome == SYNC_OK:
@@ -195,6 +197,7 @@ class ResultSyncQueue:
         output_paths: list,
         error_message: Optional[str],
         output_files: Optional[list] = None,
+        facts: Optional[dict] = None,
     ) -> str:
         """Attempt to POST job result to backend. Returns SYNC_OK,
         SYNC_TRANSPORT or SYNC_PERMANENT (classify_status)."""
@@ -204,6 +207,7 @@ class ResultSyncQueue:
         payload = {
             "status": result_status,
             "output_paths": output_paths,
+            **(facts or {}),
         }
         if output_files:
             payload["output_files"] = output_files
