@@ -39,9 +39,10 @@ from ..core.stats import (
     record_workflow_node_count,
     update_peak_vram,
 )
+from ..core import console as _console
 from ..core import state
 from ..storage import _now
-from ..storage.jobs import mark_job_synced, save_local_job, update_local_job
+from ..storage.jobs import keep_stopped_files, mark_job_synced, save_local_job, update_local_job
 from ..core import comfy_ready
 from ..core.comfy_http import comfy_url
 from . import render_start
@@ -258,6 +259,24 @@ def _never_resend(job_id) -> None:
         diag.warning("[Comcon-Monitor] Could not close cancelled job %s locally: %s", job_id, e)
 
 
+def _close_cancelled(job_id, files: list) -> None:
+    """End a job whose cancel this node received. Its result is not sent: the server
+    closed the job already. The files it had finished stay where they are; the server
+    is told their names later, because the user may have deleted the job's media."""
+    diag.info("[Comcon] Job %s was cancelled locally; skipping result POST", job_id)
+    finished = [
+        {"filename": f["filename"], "subfolder": f.get("subfolder") or "", "type": "output"}
+        for f in files if (f.get("type") or "output") == "output"
+    ]
+    if finished:
+        try:
+            keep_stopped_files(str(job_id), finished)
+            return
+        except Exception as e:
+            diag.warning("[Comcon-Monitor] Could not hold the files of cancelled job %s: %s", job_id, e)
+    _never_resend(job_id)
+
+
 def _abandon_before_render(job_id, server_url, worker_token) -> None:
     """A cancelled job that never reached ComfyUI: record it locally and move on.
 
@@ -444,6 +463,7 @@ def monitor_comfyui_ws(
     # endpoint needs to resolve outputs written into a subfolder or the temp dir.
     # output_filenames stays bare-filename-only (a backend contract).
     output_files: list[dict] = []
+    loaded_files: list[str] = []  # names a node only opened (Load Video): never a result
     finished = threading.Event()
     # Set by ComfyUI's execution_interrupted for this prompt.
     interrupted = threading.Event()
@@ -569,7 +589,7 @@ def monitor_comfyui_ws(
 
         elif mtype == "executed":
             # 2.3.93: data.node names the node that wrote these files.
-            for desc in _output_files_from_node(mdata.get("node"), mdata.get("output", {})):
+            for desc in _output_files_from_node(mdata.get("node"), mdata.get("output", {}), loaded_files):
                 output_filenames.append(desc["filename"])
                 output_files.append(desc)
                 diag.debug(
@@ -663,7 +683,7 @@ def monitor_comfyui_ws(
                         status_info = entry.get("status", {})
                         if status_info.get("completed"):
                             # Extract filenames from outputs
-                            _hist_files = _output_files_from_history(entry.get("outputs", {}))
+                            _hist_files = _output_files_from_history(entry.get("outputs", {}), loaded_files)
                             _hist_filenames = [f["filename"] for f in _hist_files]
                             if _hist_filenames:
                                 # NODE-2376: the WS "executed" event may already
@@ -706,7 +726,7 @@ def monitor_comfyui_ws(
                     hist = json.loads(hr.read().decode("utf-8"))
                     if prompt_id in hist:
                         entry = hist[prompt_id]
-                        for desc in _output_files_from_history(entry.get("outputs", {})):
+                        for desc in _output_files_from_history(entry.get("outputs", {}), loaded_files):
                             output_filenames.append(desc["filename"])
                             output_files.append(desc)
                         if output_filenames:
@@ -747,7 +767,8 @@ def monitor_comfyui_ws(
         except Exception as e:
             diag.debug("[Comcon-Monitor] generation count failed for job %s: %s", job_id, e)
 
-    _facts, _facts_col = _facts_of_finished_job(_job_meta, output_files)
+    _facts, _facts_col = _facts_of_finished_job(
+        _job_meta, output_files, only_loaded=bool(loaded_files) and not output_filenames and not error_msg)
 
     # Persist result locally before attempting to send to backend
     if error_msg:
@@ -768,10 +789,7 @@ def monitor_comfyui_ws(
             except Exception as e:
                 diag.debug("[Comcon-Monitor] Failed to record error metric for job %s: %s", job_id, e)
         if _cancel_was_requested(str(job_id)):
-            diag.info(
-                "[Comcon] Job %s was cancelled locally; skipping result POST", job_id,
-            )
-            _never_resend(job_id)
+            _close_cancelled(job_id, output_files)
         else:
             poll_post_result(
                 server_url, worker_token, job_id,
@@ -809,10 +827,7 @@ def monitor_comfyui_ws(
         except Exception as e:
             diag.warning("[Comcon-Monitor] Failed to persist local completion for job %s: %s", job_id, e)
         if _cancel_was_requested(str(job_id)):
-            diag.info(
-                "[Comcon] Job %s was cancelled locally; skipping result POST", job_id,
-            )
-            _never_resend(job_id)
+            _close_cancelled(job_id, output_files)
         else:
             poll_post_result(
                 server_url, worker_token, job_id,
@@ -836,12 +851,18 @@ def monitor_comfyui_ws(
     _chain_next_job(server_url, worker_token, job_id)
 
 
-def _facts_of_finished_job(job_meta: Optional[dict], output_files: list) -> "tuple[dict, dict]":
-    """What the preparation measured, plus the clip this render made (only for a job
-    whose length followed its sound: the server compares the two). Returned twice:
+def _facts_of_finished_job(
+    job_meta: Optional[dict], output_files: list, only_loaded: bool = False,
+) -> "tuple[dict, dict]":
+    """What the preparation measured, the results ComfyUI refused, and the clip this
+    render made (its length only for a job whose length followed its sound: the
+    server compares the two), and whether the run only opened a file and made none
+    (the server then says that instead of "zero images"). Returned twice:
     for the result POST, and as the local row's column, so a result that is sent
     again after an outage still has them. Both empty for an ordinary job."""
     facts = dict((job_meta or {}).get("result_facts") or {})
+    if only_loaded:
+        facts["only_loaded"] = True
     if not facts:
         return {}, {}
     from . import media_prep  # lazy, like every module only a prepared job needs
@@ -868,11 +889,13 @@ def poll_history_for_completion(
                 hist = json.loads(r.read().decode("utf-8"))
                 if prompt_id in hist:
                     entry = hist[prompt_id]
-                    files_meta = _output_files_from_history(entry.get("outputs", {}))
+                    loaded_files: list[str] = []
+                    files_meta = _output_files_from_history(entry.get("outputs", {}), loaded_files)
                     filenames = [f["filename"] for f in files_meta]
                     status = entry.get("status", {})
                     if status.get("completed"):
-                        _facts, _facts_col = _facts_of_finished_job(_job_meta, files_meta)
+                        _facts, _facts_col = _facts_of_finished_job(
+                            _job_meta, files_meta, only_loaded=bool(loaded_files) and not files_meta)
                         # Persist result locally before sending
                         try:
                             update_local_job(
@@ -886,6 +909,9 @@ def poll_history_for_completion(
                             )
                         except Exception as e:
                             diag.warning("[Comcon-Monitor] Failed to persist local completion for job %s: %s", job_id, e)
+                        if _cancel_was_requested(str(job_id)):
+                            _close_cancelled(job_id, files_meta)
+                            return
                         poll_post_result(
                             server_url, worker_token, job_id,
                             status="completed",
@@ -981,7 +1007,7 @@ def _chain_next_job(
         diag.debug("[Comcon] _chain_next_job: no pending jobs -- worker idle")
 
 
-def _output_files_from_node(node_id, node_output) -> list[dict]:
+def _output_files_from_node(node_id, node_output, loaded: Optional[list] = None) -> list[dict]:
     """The output file descriptors ONE ComfyUI node reported (2.3.93).
 
     ``node_output`` is that node's ui output dict (a WS ``executed`` event's
@@ -991,6 +1017,9 @@ def _output_files_from_node(node_id, node_output) -> list[dict]:
     the backend can tell two Save nodes, or a Save and a Preview, apart when a
     chain picks an image. Unknown id (None) -> the field is left out, never
     guessed. The ONE descriptor builder: every collection path calls it.
+    A file of type ``input`` is one the node only loaded (Load Video shows its
+    clip this way), not something this run made: left out, its name added to
+    ``loaded`` when the caller asks.
     """
     files: list[dict] = []
     if not isinstance(node_output, dict):
@@ -999,7 +1028,12 @@ def _output_files_from_node(node_id, node_output) -> list[dict]:
         if not isinstance(val, list):
             continue
         for item in val:
-            if isinstance(item, dict) and item.get("filename"):
+            if not isinstance(item, dict) or not item.get("filename"):
+                continue
+            if item.get("type") == "input":
+                if loaded is not None:
+                    loaded.append(item["filename"])
+            else:
                 desc = {
                     "filename": item["filename"],
                     "subfolder": item.get("subfolder", ""),
@@ -1011,12 +1045,12 @@ def _output_files_from_node(node_id, node_output) -> list[dict]:
     return files
 
 
-def _output_files_from_history(outputs) -> list[dict]:
+def _output_files_from_history(outputs, loaded: Optional[list] = None) -> list[dict]:
     """Every node's files from a ``/history`` entry's ``outputs`` dict, in its order."""
     files: list[dict] = []
     if isinstance(outputs, dict):
         for nid, nout in outputs.items():
-            files.extend(_output_files_from_node(nid, nout))
+            files.extend(_output_files_from_node(nid, nout, loaded))
     return files
 
 
@@ -1441,6 +1475,15 @@ def _execute_job_body(job: dict, server_url: str, worker_token: str) -> bool:
                 render_start.mark_render_started(str(job_id))
                 memory_release.note_ran(workflow_data)
                 diag.info("[Comcon] Queued prompt %s for job %s", prompt_id, job_id)
+                # ComfyUI can refuse one result and still make the others: it then answers
+                # 200 with node_errors, and the missing result is said with the job's result.
+                _not_made = error_codes.results_not_made(resp.get("node_errors"), workflow_data)
+                if prompt_id and _not_made:
+                    _facts["logs"] = _not_made
+                    diag.warning("[Comcon] Job %s: ComfyUI refused some results: %s", job_id,
+                                 error_codes.prompt_error_log_fields(200, resp))
+                    _outputs = error_codes.not_made_codes(resp.get("node_errors"), workflow_data)
+                    _console.user("RESULT_NOT_MADE", once_key=_outputs, outputs=_outputs)
                 # Persist prompt_id locally
                 try:
                     update_local_job(

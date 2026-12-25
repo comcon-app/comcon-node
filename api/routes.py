@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import socket
 import threading
 import time
@@ -118,6 +119,23 @@ _last_comfy_sync: float | None = None
 # The comcon_sync.js version the tab last reported on its pull
 # (X-Comcon-Web-Version); None until a tab that sends it has polled.
 _tab_web_version: str | None = None
+# An OLDER comcon_sync.js that polls beside a current one: {"web_version", "at"}. It must not pass for the
+# tab above, and does not get to draw (_current_page_should_run). _current_pull_at: the current one's last pull.
+_older_page: dict | None = None
+_current_pull_at: float = 0.0
+_DRAWING_COMMANDS = ("load_workflow", "probe_freshness_hash")
+OTHER_PAGE_SEEN_S: float = 15.0   # several polls; the poll clock is not slowed down in a background tab
+# The window that tab is drawn in (X-Comcon-Page-View on the same pull), as tab-status `page_view`.
+_tab_page_view: dict | None = None
+_PAGE_VIEW_RE = re.compile(r"(\d{1,5})x(\d{1,5})@(\d{1,2}(?:\.\d{1,2})?) (visible|hidden) (canvas|page)")
+
+
+def _page_view_of(raw) -> dict | None:
+    m = _PAGE_VIEW_RE.fullmatch(raw or "")
+    return m and {"width": int(m[1]), "height": int(m[2]), "scale": float(m[3]),
+                  "visible": m[4] == "visible", "nodes_drawn_by": m[5]}
+
+
 _pending_command: dict | None = None
 _command_set_at: float = 0.0
 _command_id_seq: int = 0
@@ -142,6 +160,7 @@ _NODE_BOOT_ID: str = os.urandom(6).hex()
 # (closed / reloaded mid-command) can be taken over.
 _command_claim: dict | None = None
 _page_last_seen: dict = {}
+_page_versions: dict = {}   # page_id -> the script version it polls with ("" from pages before 2.3.111)
 # Longer than a throttled background page stays quiet (~60 s clamp + margin),
 # the same bound the editor uses (useEditorLoad TAB_SILENT_LIMIT_S).
 CLAIM_TAKEOVER_SILENT_S: float = 75.0
@@ -152,6 +171,15 @@ def _reset_command_claim() -> None:
     """A new command was queued: nobody has claimed it yet."""
     global _command_claim
     _command_claim = None
+
+
+def _current_page_should_run(page_id: str, now: float) -> bool:
+    """A page left open over an update still runs the old script, and would draw the editor's picture with it.
+    True when `page_id` is such a page while a page with THIS node's script is open too: that one runs the command."""
+    if _page_versions.get(page_id) == COMCON_VERSION:
+        return False
+    return any(v == COMCON_VERSION and now - _page_last_seen.get(p, 0.0) <= OTHER_PAGE_SEEN_S
+               for p, v in _page_versions.items())
 
 
 from ..core.state import (
@@ -215,6 +243,10 @@ _mint_disabled_warned: bool = False
 # reauth_required, or a mint 401 with worker_reauth_required: the password was changed). The panel then shows its
 # sign-in card. Never set by a network error, a timeout or a 5xx. A sign-in or a good mint clears it.
 _relogin_required: bool = False
+# Counts sign-ins and "sign in again" words. A mint reads it before it asks the server and throws the answer away when
+# it changed meanwhile: that answer is about the sign-in before. The lock makes the check and the store one step.
+_signin_epoch: int = 0
+_signin_lock = threading.Lock()
 # One-shot guard so the startup stale-credential migration runs once.
 _stale_credentials_cleared: bool = False
 
@@ -587,10 +619,24 @@ def _seed_worker_jwt_cache(jwt: str) -> None:
     real mint than reading a credential the backend would reject.
     """
     global _mint_disabled_until_relogin, _mint_disabled_warned, _status_mint_retry_after, _relogin_required
-    _relogin_required = False
-    _mint_disabled_until_relogin = False
-    _mint_disabled_warned = False
-    _status_mint_retry_after = 0.0      # a fresh login ends the status back-off
+    global _signin_epoch
+    with _signin_lock:
+        _signin_epoch += 1
+        _relogin_required = False
+        _mint_disabled_until_relogin = False
+        _mint_disabled_warned = False
+        _status_mint_retry_after = 0.0      # a fresh login ends the status back-off
+
+
+def end_sign_in() -> None:
+    """Signed out, here (Sign out) or by the server (forced logout): drop the minted JWT, mint no more until the next
+    sign-in, and count it, so a mint already in flight throws its answer away."""
+    global _worker_jwt_cache, _worker_jwt_expires_at, _mint_disabled_until_relogin, _signin_epoch
+    with _signin_lock:
+        _signin_epoch += 1
+        _worker_jwt_cache = None
+        _worker_jwt_expires_at = 0.0
+        _mint_disabled_until_relogin = True
 
 
 def require_relogin() -> None:
@@ -599,10 +645,37 @@ def require_relogin() -> None:
     Drops it, so /comcon/status stops answering logged_in from the cache (up to 24 h) and the panel offers the
     sign-in. Minting is NOT disabled here: the next status poll asks the server, which refuses (terminal 401) while
     the worker is locked, or mints once it is free again. The worker_token stays, as on logout."""
-    global _worker_jwt_cache, _worker_jwt_expires_at, _relogin_required
-    _worker_jwt_cache = None
-    _worker_jwt_expires_at = 0.0
-    _relogin_required = True
+    global _worker_jwt_cache, _worker_jwt_expires_at, _relogin_required, _signin_epoch
+    with _signin_lock:
+        _signin_epoch += 1
+        _worker_jwt_cache = None
+        _worker_jwt_expires_at = 0.0
+        _relogin_required = True
+
+
+# The polling fallback has no control link to hear the 4008 on; its job poll is refused with this 401 instead.
+REAUTH_REFUSAL = "worker_reauth_required"
+_RELOGIN_CHECK_EVERY_S = 30.0
+_relogin_check_after: float = 0.0
+
+
+def check_relogin() -> None:
+    """The job poll was refused with REAUTH_REFUSAL: ask the server once more with a mint, and believe that answer.
+
+    The refusal alone is not enough. The server reads it through a 30 s cache per process, so just after a new sign-in
+    the poll can still be refused; the mint reads the live flag. A refused mint drops the kept JWT and shows the
+    sign-in card (_mint_worker_jwt); a good one, a timeout or a 5xx changes nothing. At most one check per 30 s."""
+    global _relogin_check_after
+    now = time.monotonic()
+    if _mint_disabled_until_relogin or now < _relogin_check_after:
+        return
+    if not _mint_lock.acquire(timeout=_MINT_WAIT_S):
+        return
+    try:
+        _relogin_check_after = now + _RELOGIN_CHECK_EVERY_S
+        _mint_worker_jwt(ask_server=True)
+    finally:
+        _mint_lock.release()
 
 
 # 2.3.105 (critic F2): ONE mint at a time, and never on ComfyUI's event loop. The mint is a blocking
@@ -660,15 +733,17 @@ def _status_logged_in() -> bool:
         return False
     if time.time() < _status_mint_retry_after or _mint_lock.locked():
         return _jwt_still_valid()
+    epoch = _signin_epoch
     if _mint_single_flight(blocking=False):
         return True
     if _mint_disabled_until_relogin:
         return False
-    _status_mint_retry_after = time.time() + _STATUS_MINT_BACKOFF_S
+    if epoch == _signin_epoch:          # no pause for an answer thrown away: the next poll asks for this sign-in
+        _status_mint_retry_after = time.time() + _STATUS_MINT_BACKOFF_S
     return _jwt_still_valid()
 
 
-def _mint_worker_jwt() -> Optional[str]:
+def _mint_worker_jwt(ask_server: bool = False) -> Optional[str]:
     """Mint a short-lived worker JWT on demand from the durable worker_token.
 
     The worker does not persist a refresh_token or perform browser-class
@@ -685,6 +760,9 @@ def _mint_worker_jwt() -> Optional[str]:
     without retrying, so a dead credential can never produce a 401 storm. A
     401 within the 60s cold-start grace window, and any transient error
     (5xx / network), return None to retry next cycle without disabling.
+
+    ask_server=True skips the cached JWT (check_relogin). An answer that a new
+    sign-in or a "sign in again" overtook is thrown away (_signin_epoch).
     """
     global _worker_jwt_cache, _worker_jwt_expires_at, _status_mint_retry_after
     global _mint_disabled_until_relogin, _mint_disabled_warned, _relogin_required
@@ -695,7 +773,7 @@ def _mint_worker_jwt() -> Optional[str]:
 
     # Serve the cached JWT while it still has at least 5 minutes of headroom.
     now = time.time()
-    if _worker_jwt_cache and now < (_worker_jwt_expires_at - 300):
+    if not ask_server and _worker_jwt_cache and now < (_worker_jwt_expires_at - 300):
         return _worker_jwt_cache
 
     cfg = load_config()
@@ -705,6 +783,7 @@ def _mint_worker_jwt() -> Optional[str]:
         return None
 
     http_url = server_url.replace("wss://", "https://").replace("ws://", "http://")
+    epoch = _signin_epoch
     try:
         req = urllib.request.Request(
             f"{http_url}/api/worker/auth/mint-jwt",
@@ -717,10 +796,14 @@ def _mint_worker_jwt() -> Optional[str]:
         new_jwt = mint_data.get("jwt", "")
         if not new_jwt:
             return None
-        _worker_jwt_cache = new_jwt
-        _worker_jwt_expires_at = _jwt_exp_epoch(new_jwt)
-        _status_mint_retry_after = 0.0          # a good mint ends the status back-off
-        _relogin_required = False               # the server takes this worker again
+        with _signin_lock:
+            if epoch != _signin_epoch:
+                diag.debug("[Comcon] mint-jwt answer thrown away: the sign-in changed while it ran.")
+                return None
+            _worker_jwt_cache = new_jwt
+            _worker_jwt_expires_at = _jwt_exp_epoch(new_jwt)
+            _status_mint_retry_after = 0.0          # a good mint ends the status back-off
+            _relogin_required = False               # the server takes this worker again
         diag.debug("[Comcon] Worker JWT minted on demand.")
         return new_jwt
     except urllib.error.HTTPError as exc:
@@ -745,9 +828,15 @@ def _mint_worker_jwt() -> Optional[str]:
             )
             if any(sig in detail for sig in _TERMINAL_MINT_SIGNALS):
                 # Definitive rejection -- stop minting until interactive re-login.
-                _mint_disabled_until_relogin = True
-                if "worker_reauth_required" in detail:
-                    _relogin_required = True
+                with _signin_lock:
+                    if epoch != _signin_epoch:
+                        diag.debug("[Comcon] mint-jwt refusal thrown away: the sign-in changed while it ran.")
+                        return None
+                    _mint_disabled_until_relogin = True
+                    if REAUTH_REFUSAL in detail:
+                        _relogin_required = True
+                        _worker_jwt_cache = None        # the kept JWT is no sign-in any more
+                        _worker_jwt_expires_at = 0.0
                 if not _mint_disabled_warned:
                     _mint_disabled_warned = True
                     diag.warning(
@@ -945,10 +1034,17 @@ def register_routes():
         The standalone page polls without it and reads from the regular queue.
         This prevents the standalone page from consuming embed-only commands.
         """
-        global _tab_web_version
+        global _tab_web_version, _tab_page_view, _older_page, _current_pull_at
         _wv = (request.headers.get("X-Comcon-Web-Version") or "").strip()
         if _wv and len(_wv) <= 32 and all(c.isalnum() or c in ".-" for c in _wv):
-            _tab_web_version = _wv
+            now = time.time()
+            if _wv == COMCON_VERSION:
+                _current_pull_at = now
+            if _wv != COMCON_VERSION and now - _current_pull_at <= OTHER_PAGE_SEEN_S:
+                _older_page = {"web_version": _wv, "at": now}
+            else:
+                _tab_web_version = _wv
+                _tab_page_view = _page_view_of(request.headers.get("X-Comcon-Page-View"))
         is_embed = request.query.get("embed") == "1"
         items = get_all_pending_embeds() if is_embed else get_all_pending_loads()
         no_cache_headers = {
@@ -1038,6 +1134,7 @@ def register_routes():
             return _aio_web.json_response({"tab_open": False, "last_sync_ago": None,
                                            "load_pending": load_pending,
                                            "web_version": _tab_web_version,
+                                           "page_view": _tab_page_view,
                                            "load_result": _last_load_result or {}})
         ago = time.time() - _last_comfy_sync
         return _aio_web.json_response({
@@ -1046,6 +1143,10 @@ def register_routes():
             "load_pending": load_pending,
             # Which comcon_sync.js the tab runs (None = a tab too old to report it).
             "web_version": _tab_web_version,
+            "page_view": _tab_page_view,
+            # An older page open beside it (null = none).
+            "older_page_version": (_older_page["web_version"] if _older_page
+                                   and time.time() - _older_page["at"] <= OTHER_PAGE_SEEN_S else None),
             # The last load's drawn / undrawn /
             # error by cmd_id ({} = none reported; the editor uses its registry).
             "load_result": _last_load_result or {},
@@ -1188,9 +1289,11 @@ def register_routes():
             page_id = ""
         if page_id:
             _page_last_seen[page_id] = _last_comfy_sync
+            _page_versions[page_id] = str(request.query.get("v") or "")[:32]
             if len(_page_last_seen) > _PAGE_SEEN_MAX:
                 for old in sorted(_page_last_seen, key=_page_last_seen.get)[: len(_page_last_seen) - _PAGE_SEEN_MAX]:
                     _page_last_seen.pop(old, None)
+                    _page_versions.pop(old, None)
         # 180 s stale guard.
         # Chrome's intensive throttling can clamp the sync.js setInterval to
         # once per 60 s when the ComfyUI tab has been hidden ≥5 min. The
@@ -1201,9 +1304,14 @@ def register_routes():
         # `TIMEOUT_MS` constant in `frontend/src/components/WorkflowEditorPanel/useEditorLoad.ts`).
         if _pending_command is not None and time.time() - _command_set_at > 180:
             _pending_command = None
+        # Pages from before the claim step send no page id and run whatever they are given.
+        if (_pending_command is not None and not page_id
+                and _pending_command.get("type") in _DRAWING_COMMANDS and _current_page_should_run("", time.time())):
+            return _aio_web.json_response({"type": "none", "boot": _NODE_BOOT_ID})
         if _pending_command is not None:
             return _aio_web.json_response({**_pending_command, "boot": _NODE_BOOT_ID})
-        return _aio_web.json_response({"type": "none", "boot": _NODE_BOOT_ID})
+        # The version lets a page left open over an update renew itself (web/tab_refresh.js).
+        return _aio_web.json_response({"type": "none", "boot": _NODE_BOOT_ID, "node_version": COMCON_VERSION})
 
     async def _handle_command_claim(request):
         """POST /comcon/command-claim -- a ComfyUI page asks to RUN the pending
@@ -1215,7 +1323,8 @@ def register_routes():
         page re-claiming gets True again; any other page gets False and skips
         it - unless the holder has not polled for CLAIM_TAKEOVER_SILENT_S (it
         was closed or reloaded mid-command), then the claim moves to the asker.
-        Only the CURRENT pending command can be claimed.
+        Only the CURRENT pending command can be claimed. A page with an older script
+        does not get a load or a probe while a page with this node's script is open.
 
         {"cmd_id", "page_id", "release": true} (sent by the
         page's pagehide via navigator.sendBeacon) RELEASES that page's claim on
@@ -1243,6 +1352,10 @@ def register_routes():
             return _aio_web.json_response({"claimed": False, "reason": "not_pending"})
         now = time.time()
         held = _command_claim
+        mine = held is not None and held.get("cmd_id") == cmd_id and held.get("page_id") == page_id
+        if (not mine and _pending_command.get("type") in _DRAWING_COMMANDS
+                and _current_page_should_run(page_id, now)):
+            return _aio_web.json_response({"claimed": False, "reason": "newer_page_open"})
         if held is None or held.get("cmd_id") != cmd_id or held.get("page_id") == page_id:
             _command_claim = {"cmd_id": cmd_id, "page_id": page_id, "at": now}
             return _aio_web.json_response({"claimed": True, "reason": "claimed"})
@@ -1313,6 +1426,10 @@ def register_routes():
                 global _last_load_result
                 _last_load_result = {"cmd_id": ack_cmd_id, "drawn": drawn, "undrawn": undrawn,
                                      "error": err, "at": time.time()}
+                # How many nodes the picture of this load holds; fewer than `drawn` = a picture that lacks nodes.
+                in_picture = body.get("in_picture")
+                if type(in_picture) is int and in_picture >= 0:
+                    _last_load_result["in_picture"] = in_picture
         _pending_command = None
         return _aio_web.json_response({"ok": True})
 
@@ -1755,7 +1872,6 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
 
     async def _handle_auth_logout(request):
         """POST /comcon/auth/logout -- clear cloud credentials from config."""
-        global _worker_jwt_cache, _worker_jwt_expires_at, _mint_disabled_until_relogin
         # Logout wipes credentials: PAGE policy (core/route_policy) -- only the
         # ComfyUI page on this machine reaches this handler.
         # worker_token is NOT cleared on logout — it's the machine's stable
@@ -1767,10 +1883,9 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
             None, save_config_fields, {"user_email": "", "user_tier": "free", "jwt": ""})
         # drop the in-memory JWT and disable minting until interactive
         # re-login. Without this, the next status poll would mint a fresh JWT
-        # from the still-valid worker_token and silently undo the logout.
-        _worker_jwt_cache = None
-        _worker_jwt_expires_at = 0.0
-        _mint_disabled_until_relogin = True
+        # from the still-valid worker_token and silently undo the logout. The
+        # counter makes a mint already in flight throw its answer away.
+        end_sign_in()
 
         # Close the WS connection so the worker goes offline immediately.
         # Set DISABLED so ws_loop doesn't reconnect with the placeholder token.

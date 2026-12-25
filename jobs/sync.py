@@ -61,6 +61,14 @@ def classify_status(status_code: "int | None") -> str:
     return SYNC_PERMANENT
 
 
+def _seconds_since(stamp: "str | None", now: datetime) -> "float | None":
+    """Whole seconds from ``stamp`` (local_jobs.completed_at) to ``now``; None when it is unreadable."""
+    try:
+        return float(max(0, int((now - datetime.fromisoformat(str(stamp))).total_seconds())))
+    except (TypeError, ValueError):
+        return None
+
+
 class ResultSyncQueue:
     """Background thread that retries failed result POSTs to the backend."""
 
@@ -158,11 +166,17 @@ class ResultSyncQueue:
                 except (json.JSONDecodeError, TypeError):
                     output_files = None
 
-            facts = result_facts(job.get("result_facts"))
-            outcome = self._post_result(
-                server_url, job_id, result_status, output_paths, error_message,
-                output_files=output_files, **({"facts": facts} if facts else {}),
-            )
+            ago = _seconds_since(job.get("completed_at"), now)
+            if result_status == "cancelled":
+                # The server closed this job itself. It only hears which files were
+                # finished, on a door that can never change the job.
+                outcome = self._post_late_files(server_url, job_id, output_files, ago) if output_files else SYNC_OK
+            else:
+                facts = {**result_facts(job.get("result_facts")), **({"finished_ago_s": ago} if ago else {})}
+                outcome = self._post_result(
+                    server_url, job_id, result_status, output_paths, error_message,
+                    output_files=output_files, **({"facts": facts} if facts else {}),
+                )
 
             if outcome == SYNC_OK:
                 try:
@@ -201,9 +215,6 @@ class ResultSyncQueue:
     ) -> str:
         """Attempt to POST job result to backend. Returns SYNC_OK,
         SYNC_TRANSPORT or SYNC_PERMANENT (classify_status)."""
-        _httpx = get_httpx_module()
-        url = server_url.rstrip("/") + f"/api/worker/job/{job_id}/result"
-        headers = worker_auth_headers(self._worker_token, {"Content-Type": "application/json"})
         payload = {
             "status": result_status,
             "output_paths": output_paths,
@@ -213,7 +224,17 @@ class ResultSyncQueue:
             payload["output_files"] = output_files
         if error_message:
             payload["error"] = error_message
+        return self._post(server_url, job_id, "result", payload)
 
+    def _post_late_files(self, server_url: str, job_id: str, files: list, ago: Optional[float]) -> str:
+        """Name the files a stopped job had finished. An older server has no such door
+        (404): delivered, and the files stay where they are."""
+        return self._post(server_url, job_id, "late-files", {"output_files": files, "finished_ago_s": ago})
+
+    def _post(self, server_url: str, job_id: str, door: str, payload: dict) -> str:
+        _httpx = get_httpx_module()
+        url = server_url.rstrip("/") + f"/api/worker/job/{job_id}/{door}"
+        headers = worker_auth_headers(self._worker_token, {"Content-Type": "application/json"})
         body = json.dumps(payload).encode("utf-8")
 
         try:
@@ -229,18 +250,18 @@ class ResultSyncQueue:
             outcome = classify_status(int(status_code))
             if outcome != SYNC_OK:
                 diag.debug(
-                    "[Comcon-Sync] POST result for job %s returned %d (%s)",
-                    job_id, status_code, outcome,
+                    "[Comcon-Sync] POST %s for job %s returned %d (%s)",
+                    door, job_id, status_code, outcome,
                 )
             return outcome
         except urllib.error.HTTPError as exc:
             # urllib raises for >= 400: the backend (or the CDN) DID answer.
             outcome = classify_status(int(exc.code))
-            diag.debug("[Comcon-Sync] POST result for job %s returned %d (%s)",
-                       job_id, exc.code, outcome)
+            diag.debug("[Comcon-Sync] POST %s for job %s returned %d (%s)",
+                       door, job_id, exc.code, outcome)
             return outcome
         except Exception as exc:
-            diag.debug("[Comcon-Sync] POST result for job %s failed (transport): %s", job_id, exc)
+            diag.debug("[Comcon-Sync] POST %s for job %s failed (transport): %s", door, job_id, exc)
             return SYNC_TRANSPORT
 
 

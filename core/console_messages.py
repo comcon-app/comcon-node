@@ -25,6 +25,7 @@ PREFIX = "[Comcon]"
 APPROVED_2026_10_08 = "founder 2026-10-08"
 APPROVED_2026_12_03 = "founder 2026-12-03"   # node 2.3.89 PAIRING_CODE
 APPROVED_2026_12_14 = "founder 2026-12-14"   # node 2.3.95 minimum console
+APPROVED_2026_12_24 = "founder 2026-12-24"   # node 2.3.110 copied disk, a result not made
 
 # The auto-start viewer prints into a window of its own, under its own title,
 # so its lines carry no prefix. Every other entry starts with PREFIX.
@@ -85,6 +86,11 @@ _ENTRIES = (
     Msg("DUPLICATE_CONNECTION", "error", "user",
         "[Comcon] Another ComfyUI on this machine is already connected to Comcon. "
         "Close it, or restart this one."),
+    # The same close code with the server's reason "copied_identity": two computers, one identity.
+    Msg("COPIED_IDENTITY", "error", "user",
+        "[Comcon] Another computer is already connected with this computer's identity. This looks like a "
+        "copied disk. If this is the copy: close ComfyUI, delete the Comcon data folder ({folder}), then "
+        "start ComfyUI and sign in.", approved=APPROVED_2026_12_24),
     Msg("CLOCK_SKEW", "error", "user",
         "[Comcon] Can't connect: this computer's clock is off by about {seconds} "
         "seconds. Turn on automatic date and time, then restart ComfyUI."),
@@ -92,6 +98,10 @@ _ENTRIES = (
         '[Comcon] Missing Python package "{package}". Run scripts/install.sh '
         "(scripts\\install.bat on Windows), then restart ComfyUI.",
         approved=APPROVED_2026_12_14),
+    # {outputs}: node classes and numbers only (error_codes.not_made_codes), never the reason: it quotes input values.
+    Msg("RESULT_NOT_MADE", "warning", "user",
+        "[Comcon] ComfyUI did not make every result of this job. Not made: {outputs}. The ComfyUI message above "
+        "says why. The other results are made as usual.", approved=APPROVED_2026_12_24),
     Msg("REMOTE_STOP", "warning", "user",
         "[Comcon] Stopping ComfyUI (requested from your Comcon dashboard)."),
     # Launch windows: a second start, a take-over, a missing drive.

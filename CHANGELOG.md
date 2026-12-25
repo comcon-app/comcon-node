@@ -1,6 +1,34 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.111] - 2026-12-24
+### Fixed
+- When you delete a job with its media while it runs, the files it had already finished go to that computer's trash too. A job you only stop keeps its files.
+- When ComfyUI refuses two results of one job, each line in the job's log names its own reason.
+- When a copied disk is refused again after a good connection, the ComfyUI window says so again.
+- A ComfyUI tab that stayed open over an update no longer runs the old Comcon page for days: it reloads itself once, but only after a minute in the background, with nothing running or waiting, no window open in ComfyUI and no unsaved change in any open workflow.
+- When a job only opened a file (for example with Load Video) and saved no new one, the node tells the server so, and the job shows that reason instead of a general one.
+- After a node update, Comcon's workflow editor draws the graph picture again instead of showing the one an older node drew.
+- When two ComfyUI tabs are open and one still runs the page from before an update, the up-to-date tab draws the graph picture.
+- The graph picture is complete when the display scale changed while the ComfyUI tab was in the background, and it shows the nodes when ComfyUI's "Nodes 2.0" is on.
+
+## [2.3.110] - 2026-12-24
+### Added
+- When a disk was copied to another computer and both connect, the ComfyUI window says so and tells you how to give the copy its own identity.
+- When ComfyUI refuses one result of a job and makes the others, the job's log says which result is missing and why. Before, the job ended as done without a word.
+### Fixed
+- A video that a node only loaded no longer counts as a result of the job. It could give the job the wrong clip length, or make a job you stopped inside ComfyUI look completed.
+- "Refresh models" names the GGUF files of the ComfyUI-GGUF pack too.
+- After the server signs a computer out, and right after you sign in, the Comcon panel shows the right sign-in state at once.
+- The README says which file names the node sends for the lists in Comcon, and names the ComfyUI versions it was tested on.
+
+## [2.3.109] - 2026-12-24
+### Fixed
+- The graph picture in Comcon's workflow editor shows every node again on newer ComfyUI versions, and it is complete when Windows or the browser scales the display.
+- The Comcon button no longer disappears from ComfyUI's left bar the first time you open a new ComfyUI.
+- After you change your Comcon password, a ComfyUI without the `websocket-client` package now shows the sign-in card too, in less than a minute. Before, it kept saying "This ComfyUI is linked."
+- The sign-in card after a password change no longer goes away again for a few minutes when a sign-in answer was already on its way.
+
 ## [2.3.108] - 2026-12-24
 ### Fixed
 - Several refresh requests from the dashboard at once no longer make the node scan your models folders again for each one: those that come during a scan share the next one.

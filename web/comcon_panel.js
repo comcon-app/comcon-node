@@ -1440,7 +1440,12 @@ function _dotFromLoad() {
     void fetchStatus();
 }
 
-function tryInjectButton() {
+// A pop-up (ComfyUI opens its Templates one on a first visit) takes our button away when it closes.
+const inPopup = (el) => !!el.closest('[role="dialog"], [aria-modal="true"], dialog, .p-dialog');
+
+// `again`: ComfyUI redrew its bar without our button. Then only a Templates BUTTON will do: while
+// the bar is hidden, the looser matches below could find some other part of the page.
+function tryInjectButton(again = false) {
     if (_injected && document.getElementById("cc-btn")) return true;
     _injected = false;
     document.getElementById("cc-btn")?.remove();
@@ -1449,8 +1454,8 @@ function tryInjectButton() {
 
     // Strategy 1: insert after the Templates button (title/text match)
     const allBtns = Array.from(
-        document.querySelectorAll("button, li[role='tab'], li[role='menuitem']")
-    );
+        document.querySelectorAll(again ? "button" : "button, li[role='tab'], li[role='menuitem']")
+    ).filter(b => !inPopup(b));
     const templateBtn = allBtns.findLast(b => {
         const t = (b.title || b.getAttribute("aria-label") || b.textContent || "")
             .toLowerCase().trim();
@@ -1463,13 +1468,16 @@ function tryInjectButton() {
         return true;
     }
 
+    if (again) return false;
+
     // Strategy 2: append to any sidebar container
+    const first = (sel) => Array.from(document.querySelectorAll(sel)).find(el => !inPopup(el));
     const sidebar =
-        document.querySelector(".side-bar-tab-bar") ||
-        document.querySelector('[class*="sideBar"]')  ||
-        document.querySelector('[class*="sidebar"]')  ||
-        document.querySelector(".p-tabmenu-nav")       ||
-        document.querySelector('[role="tablist"]');
+        first(".side-bar-tab-bar") ||
+        first('[class*="sideBar"]')  ||
+        first('[class*="sidebar"]')  ||
+        first(".p-tabmenu-nav")       ||
+        first('[role="tablist"]');
     if (sidebar) {
         sidebar.appendChild(btn);
         _injected = true;
@@ -1495,6 +1503,7 @@ app.registerExtension({
 
         // Refresh dashboard URL every 10 s (handles config changes without restart)
         _statusInterval = setInterval(async () => {
+            if (!document.getElementById("cc-btn")) tryInjectButton(true);
             await fetchStatus();
             if (_overlayEl && mustSignInAgain(_currentState, _reloginRequired)) renderOverlayState(STATE_EXPIRED);
         }, 10_000);

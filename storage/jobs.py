@@ -8,6 +8,7 @@ re-deliver outcomes that the worker generated while the backend was offline.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 from . import _db_lock, _get_conn, _row_to_dict, _now, diag
@@ -21,6 +22,8 @@ __all__ = [
     "get_unsynced_jobs",
     "cleanup_old_jobs",
     "record_sync_failure",
+    "keep_stopped_files",
+    "STOPPED_FILES_WAIT_S",
     "RESULT_SYNC_MAX_ATTEMPTS",
     "RESULT_SYNC_HORIZON_DAYS",
     "RESULT_SYNC_BACKOFF_BASE_S",
@@ -108,6 +111,31 @@ def mark_job_synced(job_id: str) -> None:
     diag.debug("[Comcon-DB] Marked job %s as synced", job_id)
 
 
+# A Stop is often the first half of deleting a project with its media, and the
+# delete itself reaches the server a moment later. The files of a stopped job are
+# named to the server after this wait, when it knows whether they were deleted.
+STOPPED_FILES_WAIT_S = 60
+
+
+def keep_stopped_files(job_id: str, files: list, now: "datetime | None" = None) -> None:
+    """Hold the names of the files a stopped job had finished for the sync queue
+    (jobs/sync.py), which tells the server once, after STOPPED_FILES_WAIT_S."""
+    now = now or datetime.now(timezone.utc)
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE local_jobs SET status = 'cancelled', result_status = 'cancelled', "
+                    "output_paths = ?, output_files = ?, completed_at = ?, synced_at = NULL, "
+                    "retry_count = 0, next_retry_at = ? WHERE job_id = ?",
+                    (json.dumps([f["filename"] for f in files]), json.dumps(files), _iso(now),
+                     _iso(now + timedelta(seconds=STOPPED_FILES_WAIT_S)), job_id),
+                )
+        finally:
+            conn.close()
+
+
 # The ONE home of the result-sync retry policy (jobs/sync.py consumes it). A
 # "backend unreachable" failure must not burn the retry budget, or a router
 # reboot during a batch would lose every result finished in that window.
@@ -142,6 +170,7 @@ def get_unsynced_jobs(limit: int = 10, now: "datetime | None" = None) -> list[di
             cursor = conn.execute(
                 """SELECT job_id, server_url, result_status, output_paths,
                           output_files, result_facts, error_message, retry_count,
+                          completed_at,
                           COALESCE(transport_failures, 0) AS transport_failures
                    FROM local_jobs
                    WHERE synced_at IS NULL

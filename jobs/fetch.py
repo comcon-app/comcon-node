@@ -83,6 +83,21 @@ def _progress_post_allowed(job_id: str, step, total, node_change: bool = False) 
         return True
 
 
+def _claim_refused(body: str) -> None:
+    """A 401 on the job claim. Only the polling fallback acts on it (the control link hears its own close), and only
+    on the server's exact word that this worker must sign in again."""
+    if not state.poll_active:
+        return
+    from ..api import routes
+    try:
+        detail = json.loads(body).get("detail")
+    except (ValueError, AttributeError) as exc:
+        diag.debug("[Comcon-Poll] unreadable 401 body: %s", exc)
+        return
+    if detail == routes.REAUTH_REFUSAL:
+        routes.check_relogin()
+
+
 def poll_fetch_job(server_url: str, worker_token: str) -> Optional[dict]:
     """GET /api/worker/job -- retrieve the next pending job for this worker."""
     # Wait for hostname to resolve before claiming jobs.
@@ -113,6 +128,8 @@ def poll_fetch_job(server_url: str, worker_token: str) -> Optional[dict]:
                     return resp.json()
                 if resp.status_code == 429:
                     retry_after = resp.headers.get("Retry-After")
+                elif resp.status_code == 401:
+                    _claim_refused(resp.text)
             else:
                 req = urllib.request.Request(url, headers=headers, method="GET")
                 with urllib.request.urlopen(req, timeout=10) as r:
@@ -123,6 +140,13 @@ def poll_fetch_job(server_url: str, worker_token: str) -> Optional[dict]:
         except urllib.error.HTTPError as exc:
             if exc.code != 429:
                 diag.debug("[Comcon-Poll] GET /api/worker/job failed: %s", exc)
+                if exc.code == 401:
+                    try:
+                        body = exc.read().decode("utf-8", errors="replace")
+                    except Exception as read_exc:       # a cut connection must not end the polling loop
+                        diag.debug("[Comcon-Poll] could not read the 401 body: %s", read_exc)
+                        return None
+                    _claim_refused(body)
                 return None
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
         except Exception as exc:

@@ -1276,9 +1276,7 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
         # credential master, so the status line cannot disagree with it.
         try:
             from ..api import routes as _routes
-            _routes._worker_jwt_cache = ""
-            _routes._worker_jwt_expires_at = 0.0
-            _routes._mint_disabled_until_relogin = True
+            _routes.end_sign_in()
         except Exception as _fl_exc:
             # Never silent. The backend gate still protects us, but a
             # node that failed to drop its cached credential must say so.

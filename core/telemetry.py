@@ -263,6 +263,8 @@ _MODEL_TYPES = [
     "checkpoints", "loras", "vae", "controlnet", "clip",
     "clip_vision", "unet", "diffusion_models", "embeddings",
     "upscale_models", "gguf",
+    # The ComfyUI-GGUF pack's own lists: ComfyUI leaves .gguf files out of unet and clip.
+    "unet_gguf", "clip_gguf",
 ]
 
 # Cached inventory + the fingerprint it was built from. The builder costs THREE

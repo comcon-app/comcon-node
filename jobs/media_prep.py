@@ -42,7 +42,9 @@ __all__ = [
 
 # What a job's result may say about its preparation, each optional. The one list:
 # the result POST (fetch.py), its re-send (sync.py) and the monitor all read it.
-RESULT_FIELDS = ("sound_s", "length_used", "clip_s", "memory_freed")
+# For a job of any kind: ``logs`` = lines for the job's own log (a result ComfyUI refused to make);
+# ``only_loaded`` = the run opened a file and made none.
+RESULT_FIELDS = ("sound_s", "length_used", "clip_s", "memory_freed", "logs", "only_loaded")
 
 _OPS = ("copy", "extract_sound")           # also their order
 _COPY_CHUNK = 4 * 1024 * 1024

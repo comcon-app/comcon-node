@@ -40,9 +40,10 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { comconLog } from "./comcon_log.js";
 import { startPollClock } from "./poll_clock.js";
+import { createTabRefresh, dialogIsOpen } from "./tab_refresh.js";
 import {
     comconLoadLineage, graphContentHash, installUserInputWatch, loadIntoComconTab, ownedActiveComconGraph,
-    refreshComconStamp, settleComconTab,
+    proveComconOwnership, refreshComconStamp, settleComconTab,
 } from "./comcon_tab.js";
 import { apiWorkflowToGraph, unwrapApiWorkflow } from "./comcon_api_graph.js";
 import { syncBeaconUrl, syncFetch } from "./comcon_sync_token.js";
@@ -70,7 +71,7 @@ const PNG_QUALITY           = 0.7;
 // This file's own version, sent on every pull so the
 // node (and the editor) can tell which comcon_sync.js the tab runs. Pinned
 // equal to core/state.py COMCON_VERSION by tests/test_web_version_pin.py.
-const COMCON_WEB_VERSION = "2.3.108";
+const COMCON_WEB_VERSION = "2.3.111";
 let _embedModeActive = false;
 // In embedded mode, suppress all workflow pushes until we receive the first
 // LOAD_WORKFLOW command. Without this, ComfyUI's auto-loaded startup workflow
@@ -417,7 +418,7 @@ async function _pushContent(build) {
 // load's hi-res snapshot with a factor-1 one of the same content (ComfyUI's
 // graphChanged after our mark-clean, an extension's late normalisation, the
 // user switching back to the Comcon tab).
-let _lastPngPush = { workflowId: "", lineage: "", factor: 0 };
+let _lastPngPush = { workflowId: "", lineage: "", factor: 0, inPicture: null };
 function _isResolutionDowngrade(workflowId, lineage, factor) {
     const last = _lastPngPush;
     return !!workflowId && !!lineage && last.workflowId === workflowId && last.lineage === lineage
@@ -576,6 +577,15 @@ function _computeFreshnessHash() {
     } catch (_) {
         return "";
     }
+}
+
+/**
+ * What a kept editor picture is compared by: the workflow, and the version of this script, because the picture
+ * is its drawing. Without the version, a picture drawn wrongly by an older node was shown again after the update.
+ */
+function _pictureFreshness() {
+    const hash = _computeFreshnessHash();
+    return hash && hash + "-" + COMCON_WEB_VERSION;
 }
 
 // Skip captures when nothing meaningful changed since last push.
@@ -787,6 +797,16 @@ function _captureFallbackFactors(factor) {
     return [factor, 4, 2].filter((f, i, all) => f > 1 && f <= factor && all.indexOf(f) === i);
 }
 
+// The window this page is drawn in, for tab-status: "WIDTHxHEIGHT@SCALE visible|hidden canvas|page"
+// (the last word: who draws the nodes, the canvas or ComfyUI's "Nodes 2.0"). Nothing about the user or the workflow.
+function _pageView() {
+    const g = globalThis;
+    return (Number(g.innerWidth) || 0) + "x" + (Number(g.innerHeight) || 0)
+        + "@" + Math.round((Number(g.devicePixelRatio) || 1) * 100) / 100
+        + (g.document?.visibilityState === "visible" ? " visible" : " hidden")
+        + (g.LiteGraph?.vueNodesMode === true ? " page" : " canvas");
+}
+
 // A fallback to the live canvas carries WHY each factor failed (`note`, e.g. "4:empty 7416x3780"),
 // so the backend's EDITOR_SNAPSHOT_LOW_RES line names the cause with debug off.
 function _captureCanvasAtFactor(lc, canvas, factor) {
@@ -806,8 +826,33 @@ function _editorLoadNeedsHighResRetry(lastPush, workflowId) {
     return !lastPush || lastPush.workflowId !== workflowId || !(lastPush.factor > 1);
 }
 
+// How many of the workflow's nodes the last draw put on the canvas; null when ComfyUI does not tell.
+// ComfyUI's "Nodes 2.0" draws them as page elements over the canvas, so the canvas itself then holds none.
+function _nodesOnCanvas(lc) {
+    if (globalThis.LiteGraph?.vueNodesMode === true) return 0;
+    return Array.isArray(lc.visible_nodes) ? lc.visible_nodes.length : null;
+}
+
+// Runs `draw` with "Nodes 2.0" off, so the nodes are drawn on the canvas, then puts it back.
+// The classic drawing may make a node larger; that must not stay in the user's workflow.
+function _withCanvasNodes(graph, draw) {
+    const lg = globalThis.LiteGraph;
+    if (lg?.vueNodesMode !== true) return draw();
+    const sizes = (graph._nodes || []).map((n) => [n, n.size?.[0], n.size?.[1]]);
+    lg.vueNodesMode = false;
+    try {
+        return draw();
+    } finally {
+        for (const [n, w, h] of sizes) {
+            if (n.size && (n.size[0] !== w || n.size[1] !== h)) n.setSize?.([w, h]);
+        }
+        lg.vueNodesMode = true;
+    }
+}
+
 function _liveCanvasResult(lc, canvas) {
     return {
+        nodes_in_picture: _nodesOnCanvas(lc),
         dataUrl: canvas.toDataURL("image/webp", 0.95),
         canvas_width: canvas.clientWidth,
         canvas_height: canvas.clientHeight,
@@ -816,6 +861,10 @@ function _liveCanvasResult(lc, canvas) {
         ds_offset_y: Number(lc.ds?.offset?.[1]) || 0,
         factor: 1,
     };
+}
+
+function _setCanvasDpr(canvas, dpr) {
+    if (dpr !== 1) canvas.getContext("2d").setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 
 // One render at `factor` (> 1); null when it did not produce an image.
@@ -827,6 +876,10 @@ function _renderCanvasAtFactor(lc, canvas, factor, notes = []) {
     if (factor <= 1) {
         return _liveResult("factor");
     }
+    // Newer ComfyUI measures the window again in the first draw after the display scale changed. A tab in the
+    // background gets no draw, so that draw would be ours and undo the size set below: let it happen first.
+    if (Number(lc.dpr) && lc.dpr !== Math.max(1, Number(globalThis.devicePixelRatio) || 1)) lc.draw(true, true);
+
     const cssW = canvas.clientWidth;
     const cssH = canvas.clientHeight;
     if (!cssW || !cssH) {
@@ -874,13 +927,23 @@ function _renderCanvasAtFactor(lc, canvas, factor, notes = []) {
     const origOffsetX = Number(lc.ds?.offset?.[0]) || 0;
     const origOffsetY = Number(lc.ds?.offset?.[1]) || 0;
 
+    // ComfyUI draws in CSS pixels under a `dpr` transform (display scale, browser zoom); resizing
+    // the canvas resets that transform, and only ComfyUI's newest versions set it again per draw.
+    // It never goes below 1, also when the browser is zoomed out.
+    const dpr = Math.max(1, Number(lc.dpr) || Number(globalThis.devicePixelRatio) || 1);
+    const origViewport = lc.ds?.viewportSize;
+
     let dataUrl = null;
+    let nodesInPicture = null;
     let failWhy = "";   // for the push's capture_note when this factor yields nothing
     try {
         canvas.width = buffW;
         canvas.height = buffH;
+        _setCanvasDpr(canvas, dpr);
+        // Newer ComfyUI leaves out nodes outside a REMEMBERED window size, not outside canvas.width.
+        lc.ds?.setViewportSize?.(buffW / dpr, buffH / dpr);
         if (lc.ds) {
-            lc.ds.scale = scaleFactor;
+            lc.ds.scale = scaleFactor / dpr;
             if (Array.isArray(lc.ds.offset)) {
                 lc.ds.offset[0] = -bbox.minX + PAD;
                 lc.ds.offset[1] = -bbox.minY + PAD;
@@ -897,7 +960,10 @@ function _renderCanvasAtFactor(lc, canvas, factor, notes = []) {
             lc.dirty_canvas = true;
             lc.dirty_bg = true;
         }
-        lc.draw(true, true);
+        nodesInPicture = _withCanvasNodes(graph, () => { lc.draw(true, true); return _nodesOnCanvas(lc); });
+        if (canvas.width !== buffW || canvas.height !== buffH) {
+            throw new Error("resized " + canvas.width + "x" + canvas.height);
+        }
 
         // Widget-text overlay for HTML-overlay widgets.
         //
@@ -950,6 +1016,8 @@ function _renderCanvasAtFactor(lc, canvas, factor, notes = []) {
         try {
             canvas.width = origW;
             canvas.height = origH;
+            _setCanvasDpr(canvas, dpr);
+            if (lc.ds?.setViewportSize) lc.ds.viewportSize = origViewport;
             if (lc.ds) {
                 lc.ds.scale = origScale;
                 if (Array.isArray(lc.ds.offset)) {
@@ -999,6 +1067,7 @@ function _renderCanvasAtFactor(lc, canvas, factor, notes = []) {
         ds_offset_x: -bbox.minX + PAD,
         ds_offset_y: -bbox.minY + PAD,
         factor,
+        nodes_in_picture: nodesInPicture,
     };
 }
 
@@ -1051,7 +1120,7 @@ async function captureAndPushPng(allowHighRes = false, reason = "change") {
                 const dsOffsetY = Number(dsOffset[1]) || 0;
                 const dsKey = `${dsScale}|${dsOffsetX}|${dsOffsetY}`;
                 const contentHash = _computeWorkflowContentHash();
-                const freshnessHash = _computeFreshnessHash();
+                const freshnessHash = _pictureFreshness();
                 const sinceLastPush = Date.now() - _lastSuccessfulPushAt;
                 const stalePush = sinceLastPush > FORCE_PUSH_INTERVAL_MS;
                 if (!stalePush && contentHash && contentHash === _lastCapturedContentHash && dsKey === _lastCapturedDsKey) {
@@ -1100,7 +1169,7 @@ async function captureAndPushPng(allowHighRes = false, reason = "change") {
                     probeImg.src = dataUrl;
                 } catch (_) { /* probe is diagnostic only */ }
                 comconLog.diag("captureAndPushPng: dataUrl size=" + dataUrl.length + " - pushing");
-                rec = { contentHash, dsKey, workflowId: capturedWorkflowId, lineage, factor: usedFactor };
+                rec = { contentHash, dsKey, workflowId: capturedWorkflowId, lineage, factor: usedFactor, inPicture: result.nodes_in_picture ?? null };
                 return {
                     // API Contract 1 - GRAPH_SNAPSHOT canvas + viewport metadata.
                     // Despite the name, `png_data_url` may carry a
@@ -1144,7 +1213,7 @@ async function captureAndPushPng(allowHighRes = false, reason = "change") {
             _lastSuccessfulPushAt = Date.now();
             // Only a capture that LANDED guards against a
             // later downgrade (a failed hi-res push must not block factor 1).
-            if (sent.ok) _lastPngPush = { workflowId: rec.workflowId, lineage: rec.lineage, factor: rec.factor };
+            if (sent.ok) _lastPngPush = { workflowId: rec.workflowId, lineage: rec.lineage, factor: rec.factor, inPicture: rec.inPicture };
             comconLog.diag("captureAndPushPng: push complete (workflow_id=" + rec.workflowId + ", hash=" + rec.contentHash + ", factor=" + rec.factor + ", ok=" + sent.ok + ")");
         } catch (err) {
             comconLog.error("PREVIEW_FAILED", err);
@@ -1446,6 +1515,26 @@ function _stripSavedViewportForEditorLoad(graphData) {
     }
 }
 
+// This page renews itself after a node update, when nobody can lose anything
+// by it (rules: tab_refresh.js).
+const _tabRefresh = createTabRefresh({
+    ownVersion: COMCON_WEB_VERSION,
+    now: () => Date.now(),
+    isHidden: () => document.visibilityState === "hidden",
+    isTop: () => window.top === window && !_embedModeActive,
+    isBusy: () => _processingCommandId !== null || _captureInflight !== null || _ackInFlight !== null
+        || _isLayerOneSuppressed() || _pendingCloseAfterRender || _isComfyExecuting(),
+    isDialogOpen: () => dialogIsOpen(document),
+    getStore: _getWorkflowStore,
+    isOwnTab: (wf) => proveComconOwnership(app, _getWorkflowStore(), wf).owned,
+    readQueue: async () => {
+        const resp = await api.fetchApi("/queue", { cache: "no-store" });
+        return resp.ok ? await resp.json() : null;
+    },
+    session: _sessionStore(),
+    reload: () => window.location.reload(),
+});
+
 /**
  * Editor command pipeline.
  *
@@ -1458,7 +1547,7 @@ function _stripSavedViewportForEditorLoad(graphData) {
  */
 async function checkPendingCommand() {
     try {
-        const resp = await syncFetch('/comcon/pending-command?page=' + encodeURIComponent(_pageId));
+        const resp = await syncFetch('/comcon/pending-command?page=' + encodeURIComponent(_pageId) + '&v=' + COMCON_WEB_VERSION);
         const cmd = await resp.json();
         if (!cmd || typeof cmd !== "object") return;
         // A different node process -> its ids restart.
@@ -1468,6 +1557,9 @@ async function checkPendingCommand() {
         if (cmdId === null) {
             // Nothing pending: an un-landed ACK has nothing left to clear.
             _cmdLedger.unacked = null;
+            if (await _tabRefresh.check(cmd.node_version) === "reloaded") {
+                comconLog.diag("reloading this page: the node is now " + cmd.node_version);
+            }
             return;
         }
         if (cmdId <= _cmdLedger.doneId) {
@@ -1517,7 +1609,7 @@ async function checkPendingCommand() {
             // fit-to-view. This is the cheap primitive that lets the editor verify
             // a cached image is still fresh without a full 20-30s capture.
             try {
-                const probeHash = _computeFreshnessHash();
+                const probeHash = _pictureFreshness();
                 await ackForCmd({ freshness_hash: probeHash });
             } finally {
                 _processingCommandId = null;
@@ -1645,6 +1737,7 @@ async function checkPendingCommand() {
             // factor N. This is the ONLY call site that opts in to high-res
             // capture; periodic / Layer-1 / afterChange all stay on factor 1
             // (the high-res render is expensive and resizes the live canvas).
+            const earlierPush = _lastPngPush;
             await captureAndPushPng(true, "load");
             comconLog.diag("load_workflow → captureAndPushPng done");
             // A just-opened tab can fail every high-res factor once (the live
@@ -1695,8 +1788,11 @@ async function checkPendingCommand() {
             // captures resume from the next tick.
             _popLayerOneSuppression();
             // {drawn, undrawn, error} for an
-            // API-format load; nothing extra for a UI-format one.
-            await ackForCmd(loadOut.result || {});
+            // API-format load, and how many nodes the picture that landed for it holds
+            // (null = no picture landed, or unknown); nothing extra for a UI-format one.
+            const landed = _lastPngPush !== earlierPush && _lastPngPush.workflowId === _currentWorkflowId
+                ? _lastPngPush.inPicture ?? null : null;
+            await ackForCmd(loadOut.result ? { ...loadOut.result, in_picture: landed } : {});
             comconLog.diag("load_workflow → ACK sent for cmd_id=" + cmd.cmd_id);
             } finally {
                 // Release the concurrency lock so
@@ -2474,7 +2570,7 @@ app.registerExtension({
         // Worker clock (see startPollClock in poll_clock.js).
         const _pollTick = async () => {
             try {
-                const pullHeaders = { "X-Comcon-Web-Version": COMCON_WEB_VERSION };
+                const pullHeaders = { "X-Comcon-Web-Version": COMCON_WEB_VERSION, "X-Comcon-Page-View": _pageView() };
                 // Abort any still-in-flight pull from a prior tick before
                 // starting a new one, so overlapping polls can't pile up.
                 if (_pollAbortController) _pollAbortController.abort();
@@ -2535,6 +2631,7 @@ app.registerExtension({
         // Listener is idempotent — installed once per page load.
         try {
             document.addEventListener("visibilitychange", () => {
+                _tabRefresh.visibilityChanged();
                 if (document.visibilityState === "visible") {
                     // Fire-and-forget — checkPendingCommand handles its own
                     // errors and refreshes _last_comfy_sync on every call.

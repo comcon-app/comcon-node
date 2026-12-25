@@ -38,7 +38,7 @@ from ..core.state import (
     ws_lock,
     ws_send,
 )
-from ..core.config import load_config, CONFIG_PATH, is_placeholder_token, server_url_is_secure
+from ..core.config import load_config, CONFIG_PATH, get_data_dir, is_placeholder_token, server_url_is_secure
 from ..core.backends import WS_BACKEND, get_websocket_client_module
 from ..core import state
 from ..core import console as _console
@@ -296,6 +296,9 @@ def _poll_identity_then_sync(worker_token: str, server_url: str) -> None:
 # The reason of a 4008 close that means "sign in again" (backend/core/worker_auth.py REAUTH_WS_CLOSE_REASON). Every
 # other 4008 (bad signature, clock skew) says nothing about the sign-in.
 REAUTH_CLOSE_REASON = "reauth_required"
+# The reason of a 4009 close when another COMPUTER holds this one's identity (a copied disk). Every other 4009 is a
+# second ComfyUI on this machine.
+COPIED_IDENTITY_CLOSE_REASON = "copied_identity"
 
 
 # RFC 6455 close-code → human label. Only the codes we expect from a
@@ -919,7 +922,8 @@ def ws_loop() -> None:
             if _console.was_emitted("UNREACHABLE", "link"):
                 _console.reset_once("UNREACHABLE", "link")
                 _console.user("RECONNECTED")
-            for _cid in ("AUTH_INVALID", "DUPLICATE_CONNECTION", "CLOCK_SKEW", "NOT_SIGNED_IN"):
+            for _cid in ("AUTH_INVALID", "DUPLICATE_CONNECTION", "COPIED_IDENTITY", "CLOCK_SKEW",
+                         "NOT_SIGNED_IN"):
                 _console.reset_once(_cid, "close")
 
             diag.debug("[Comcon] Connected to Comcon server.")
@@ -1087,8 +1091,12 @@ def ws_loop() -> None:
                 force_dormant[0] = True
             elif close_status_code == 4009:
                 diag.debug("[Comcon] Duplicate connection detected (code=4009)")
-                _console.user("DUPLICATE_CONNECTION", once_key="close")
-                log_local("CRITICAL", "Duplicate connection detected (4009)")
+                if str(close_msg or "").strip() == COPIED_IDENTITY_CLOSE_REASON:
+                    _console.user("COPIED_IDENTITY", once_key="close", folder=get_data_dir())
+                    log_local("CRITICAL", "Another computer uses this computer's identity (4009)")
+                else:
+                    _console.user("DUPLICATE_CONNECTION", once_key="close")
+                    log_local("CRITICAL", "Duplicate connection detected (4009)")
                 state.set_connection_detail("duplicate_connection")
                 force_dormant[0] = True
             elif close_status_code == 4011:

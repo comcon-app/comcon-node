@@ -4,7 +4,7 @@
 
 # Your ComfyUI. Anywhere.
 
-<img src="assets/comcon-mobile.gif" alt="Running a ComfyUI batch from a phone with Comcon" width="300">
+<img src="assets/comcon-mobile.webp" alt="Running a ComfyUI batch from a phone with Comcon" width="300">
 
 Run your own ComfyUI from any browser or phone. No port forwarding.
 
@@ -84,7 +84,7 @@ Some features need a paid plan; see [pricing](https://comcon.run/pricing).
 
 ## Quick start
 
-**1. Install the node** (tested on ComfyUI 0.18.1 and 0.20.1, other versions are not tested yet; needs Python 3.10 or newer)
+**1. Install the node** (tested on ComfyUI 0.18.1 and 0.49.0, other versions are not tested yet; needs Python 3.10 or newer)
 
 Not tested on macOS yet. It may work.
 
@@ -154,7 +154,7 @@ Everything below is what the code does. If you find a difference, please report 
 
 **What it sends to Comcon**
 - To identify your machine: OS, GPU, CPU, RAM, ComfyUI and Python versions, free disk space, and a hashed hardware ID.
-- So the dashboard can build jobs: the names of your installed node types and model files (with their folder, never your full paths), sent when it connects and about every 12 minutes.
+- So the dashboard can build jobs: the names of your installed node types and model files (with their folder), and the names of files and folders that your nodes offer as choices, for example from ComfyUI's input folder, sent when it connects and about every 12 minutes. The files themselves are not sent with this list. Full paths that start with a Windows drive letter or a home folder are removed first; other full paths that a node offers can be included.
 - While the Comcon tab is open in ComfyUI: that tab's workflow and a picture of its canvas, so the dashboard can show and edit it. Other tabs are never sent.
 - Job results: images and videos from your machine reach the dashboard through the Comcon server. We pass them through; we do not store full-size copies.
 - A small status message (node version, connected) while it is connected.
