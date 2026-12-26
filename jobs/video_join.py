@@ -310,10 +310,11 @@ def _timeline(clips, fps, size, between, skip, cancel, deadline):
     # tail of the final clip is empty by construction (keep == 0)
 
 
-def _encode_audio(out, a_st, blocks, cancel, deadline) -> None:
+def _encode_audio(out, a_st, blocks, cancel, deadline) -> Iterator[float]:
     """Feed the streamed blocks to the AAC encoder in 1024-sample frames; the
     last frame is padded with silence. Cancel and the deadline are checked
-    per block."""
+    per block. A generator: after each block it says how many seconds are in,
+    so the caller writes the sound beside the picture, not after it."""
     import av
     import numpy as np
     pend, pts = np.zeros((2, 0), np.float32), 0
@@ -336,10 +337,24 @@ def _encode_audio(out, a_st, blocks, cancel, deadline) -> None:
         for s0 in range(0, n, 1024):
             push(pend[:, s0:s0 + 1024])
         pend = pend[:, n:].copy()
+        yield pts / SAMPLE_RATE
     if pend.shape[1]:
         push(np.pad(pend, ((0, 0), (0, 1024 - pend.shape[1]))))
     for pkt in a_st.encode():
         out.mux(pkt)
+
+
+#: The index goes to the front of the file, so a player can start before it has all of it.
+_MP4_OPTIONS = {"movflags": "+faststart"}
+
+
+def _finish(out) -> None:
+    """Close a film that is complete. The index is written here, so a failure (a full disk) is a
+    broken film, never a finished one."""
+    try:
+        out.close()
+    except _av_errors():
+        raise _JoinError("encode_failed")
 
 
 def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -> dict:
@@ -352,7 +367,7 @@ def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -
     est = max(1, int(sum(c["seconds"] for c in clips) * fps))
     frames_out, last_pct = 0, -1
     try:
-        out = av.open(str(out_part), "w", format="mp4")
+        out = av.open(str(out_part), "w", format="mp4", options=_MP4_OPTIONS)
     except _av_errors():
         raise _JoinError("encode_failed")
     try:
@@ -360,11 +375,15 @@ def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -
         vs = out.add_stream("libx264", rate=rate)
         cc = vs.codec_context
         cc.width, cc.height, cc.pix_fmt = W, H, "yuv420p"
+        cc.thread_type = "FRAME"  # one slice per frame, like the clips: PyAV's default cuts one per thread
         cc.options = {"crf": str(crf), "preset": preset}
-        a_st = None
+        a_st = feed = None
         if has_audio:
             a_st = out.add_stream("aac", rate=SAMPLE_RATE)
             a_st.codec_context.layout = "stereo"
+            feed = _encode_audio(out, a_st, _audio_blocks(clips, fps, between, skip, cancel, deadline),
+                                 cancel, deadline)
+        sound_s = 0.0
         tb = 1 / rate
         for arr in _timeline(clips, fps, size, between, skip, cancel, deadline):
             if cancel.is_set():
@@ -376,6 +395,8 @@ def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -
                 fr.pts, fr.time_base = frames_out, tb
                 for pkt in vs.encode(fr.reformat(format="yuv420p")):
                     out.mux(pkt)
+                while feed is not None and sound_s < frames_out / fps:
+                    sound_s = next(feed, float("inf"))
             except _av_errors():
                 raise _JoinError("encode_failed")
             frames_out += 1
@@ -386,11 +407,11 @@ def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -
         try:
             for pkt in vs.encode():
                 out.mux(pkt)
-            if a_st is not None:
-                _encode_audio(out, a_st, _audio_blocks(clips, fps, between, skip, cancel, deadline),
-                              cancel, deadline)
+            for _ in feed or ():
+                pass
         except _av_errors():
             raise _JoinError("encode_failed")
+        _finish(out)
     finally:
         try:
             out.close()
@@ -463,7 +484,7 @@ def _copy_join(clips, plan, with_audio, out_part, cancel, deadline, progress) ->
     """Remux the clips' packets, no decode: pts/dts shifted to follow each other."""
     import av
     try:
-        out = av.open(str(out_part), "w", format="mp4")
+        out = av.open(str(out_part), "w", format="mp4", options=_MP4_OPTIONS)
     except _av_errors():
         raise _JoinError("encode_failed")
     try:
@@ -514,6 +535,7 @@ def _copy_join(clips, plan, with_audio, out_part, cancel, deadline, progress) ->
             t0 += v_hi - v_lo
             done += cl["seconds"]
             progress("join", min(99, int(done * 100 / total)))
+        _finish(out)
     except _av_errors():
         raise _JoinError("encode_failed")
     finally:

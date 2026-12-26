@@ -1,6 +1,12 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.112] - 2026-12-25
+### Fixed
+- A joined video can start playing before it has fully arrived: its index is now at the start of the file, and its sound sits next to the picture it belongs to.
+- A joined video that had to be re-encoded now stores each frame in one piece, like the clips it is made from. Before, a frame was split into several pieces.
+- A join whose video cannot be finished, for example because the disk is full, now ends as failed instead of done.
+
 ## [2.3.111] - 2026-12-24
 ### Fixed
 - When you delete a job with its media while it runs, the files it had already finished go to that computer's trash too. A job you only stop keeps its files.
