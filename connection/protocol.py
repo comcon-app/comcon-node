@@ -252,6 +252,18 @@ VIDEO_JOIN_FIELDS = {
     "quality": {"type": "str", "required": True},
     "skip_repeated_frame": {"type": "bool", "required": True},
     "output_name": {"type": "str", "required": True},
+    # 2.3.113: one sound file over the whole film, or absent/None. See VIDEO_JOIN_TRACK_FIELDS.
+    "soundtrack": {"type": "dict|None", "required": False},
+}
+# soundtrack: the file (already in this PC's ComfyUI folders), the two volumes in
+# percent and the fade in and out of the track in seconds (0 = a plain cut).
+VIDEO_JOIN_TRACK_FIELDS = {
+    "filename": {"type": "str", "required": True},
+    "subfolder": {"type": "str", "required": True},
+    "type": {"type": "str", "required": True},
+    "track_volume": {"type": "int", "required": True},
+    "clip_volume": {"type": "int", "required": True},
+    "fade_s": {"type": "float", "required": True},
 }
 VIDEO_JOIN_CLIP_FIELDS = {
     "filename": {"type": "str", "required": True},
@@ -267,6 +279,7 @@ VIDEO_JOIN_PROGRESS_FIELDS = {
     "percent": {"type": "int", "required": True},
 }
 VIDEO_JOIN_RESULT_FIELDS = {
+    "preview_filename": {"type": "str", "required": False},  # a light copy for the first playback
     "type": {"type": "str", "required": True},
     "job_id": {"type": "str", "required": True},
     "ok": {"type": "bool", "required": True},

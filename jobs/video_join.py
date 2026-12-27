@@ -25,6 +25,7 @@ from fractions import Fraction
 from typing import Callable, Iterator, Optional
 
 from ..core.state import diag
+from .film_preview import PREVIEW_TIMEOUT_S, make_preview, preview_path
 from ..power_tools.containment import ContainmentError, resolve_media_path
 
 MAX_TOTAL_S = 600.0                  # joined length cap
@@ -172,6 +173,23 @@ def _zeros(n):
         yield np.zeros((2, min(_AUDIO_CHUNK, n - s)), np.float32)
 
 
+def _stereo(stream):
+    """What turns one audio stream's frames into float32 (2, n) at SAMPLE_RATE. A mono
+    stream is copied to both sides at its own level, as the app's browser join does;
+    PyAV's own mono to stereo step turns it down by 3 dB."""
+    import av
+    import numpy as np
+    mono = stream.codec_context.channels == 1
+    rs = av.AudioResampler(format="fltp", layout="mono" if mono else "stereo", rate=SAMPLE_RATE)
+
+    def run(frame):
+        for o in rs.resample(frame):
+            arr = o.to_ndarray()
+            yield np.repeat(arr, 2, axis=0) if mono else arr
+
+    return run
+
+
 def _clip_audio_iter(path, start_s, end_s, seconds, skip_s, cancel, deadline) -> Iterator["numpy.ndarray"]:  # noqa: F821
     """Yield float32 (2, n) blocks at SAMPLE_RATE: the trim of one clip, cut or
     padded with silence to ``seconds``, minus its first ``skip_s``. Streams the
@@ -202,19 +220,19 @@ def _clip_audio_iter(path, start_s, end_s, seconds, skip_s, cancel, deadline) ->
         with _open_clip(path) as c:
             if c.streams.audio:
                 st = c.streams.audio[0]
-                rs = av.AudioResampler(format="fltp", layout="stereo", rate=SAMPLE_RATE)
+                resample = _stereo(st)
                 for fr in c.decode(st):
                     check()
-                    for o in rs.resample(fr):
-                        blk = window(o.to_ndarray())
+                    for arr in resample(fr):
+                        blk = window(arr)
                         if blk is not None:
                             sent += blk.shape[1]
                             yield blk.astype("float32", copy=False)
                     if pos >= w1:
                         break
                 if pos < w1:
-                    for o in rs.resample(None):
-                        blk = window(o.to_ndarray())
+                    for arr in resample(None):
+                        blk = window(arr)
                         if blk is not None:
                             sent += blk.shape[1]
                             yield blk.astype("float32", copy=False)
@@ -274,6 +292,104 @@ def _audio_blocks(clips, fps, between, skip, cancel, deadline) -> Iterator["nump
         hold = buf
     if hold.shape[1]:
         yield hold
+
+
+# --- a sound track over the whole film (2.3.113) ------------------------------
+def _track_of(data: dict) -> Optional[dict]:
+    """The frame's ``soundtrack``, checked and resolved, or None when there is none."""
+    raw = data.get("soundtrack")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise _JoinError("not_found")
+
+    def number(key, top):
+        v = raw.get(key)
+        return min(float(top), max(0.0, float(v))) if isinstance(v, (int, float)) else 0.0
+
+    path = _resolve(raw)
+    if not _has_audio(path):
+        raise _JoinError("decode_failed")
+    return {"path": path, "gain": number("track_volume", 100) / 100.0,
+            "clip_gain": number("clip_volume", 100) / 100.0, "fade_s": number("fade_s", 60)}
+
+
+def _looped_audio(path, cancel, deadline) -> Iterator["numpy.ndarray"]:  # noqa: F821
+    """The track's samples as float32 (2, n) blocks, starting again each time it ends."""
+    while True:
+        got = 0
+        try:
+            with _open_clip(path) as c:
+                st = c.streams.audio[0]
+                resample = _stereo(st)
+                for fr in c.decode(st):
+                    if cancel.is_set():
+                        raise _JoinError("cancelled")
+                    if time.monotonic() > deadline:
+                        raise _JoinError("timeout")
+                    for arr in resample(fr):
+                        got += arr.shape[1]
+                        yield arr.astype("float32", copy=False)
+                for arr in resample(None):
+                    got += arr.shape[1]
+                    yield arr.astype("float32", copy=False)
+        except _av_errors() as exc:
+            diag.warning("[Comcon] video job cannot read the sound track %s: %s", path, exc)
+            raise _JoinError("decode_failed")
+        if not got:
+            raise _JoinError("decode_failed")
+
+
+def _with_track(blocks, track, clip_gain, cancel, deadline) -> Iterator["numpy.ndarray"]:  # noqa: F821
+    """The clips' joined sound plus the track. The track fades in at the start and
+    out at the end of the film; the same sum as the app's browser join. Only the
+    last fade-length is held back, to know where the film ends."""
+    import numpy as np
+    fade = int(round(track["fade_s"] * SAMPLE_RATE))
+    source = _looped_audio(track["path"], cancel, deadline)
+    spare = np.zeros((2, 0), np.float32)
+    own, under = spare, spare
+    at = 0                                    # film sample of the first held one
+
+    def mix(a, b, start, total=None):
+        gain = np.full(a.shape[1], track["gain"], np.float32)
+        if fade:
+            pos = np.arange(start, start + a.shape[1], dtype=np.float32)
+            env = np.minimum(1.0, pos / fade)
+            if total is not None:
+                env = np.minimum(env, (total - pos) / fade)
+            gain *= np.clip(env, 0.0, 1.0)
+        return np.clip(a * clip_gain + b * gain, -1.0, 1.0).astype(np.float32)
+
+    for blk in blocks:
+        n = blk.shape[1]
+        while spare.shape[1] < n:
+            spare = np.concatenate([spare, next(source)], axis=1)
+        own = np.concatenate([own, blk], axis=1)
+        under = np.concatenate([under, spare[:, :n]], axis=1)
+        spare = spare[:, n:]
+        ready = own.shape[1] - fade
+        if ready > 0:
+            yield mix(own[:, :ready], under[:, :ready], at)
+            own, under = own[:, ready:], under[:, ready:]
+            at += ready
+    if own.shape[1]:
+        yield mix(own, under, at, total=at + own.shape[1])
+
+
+def _sound_blocks(clips, fps, between, skip, sound, track, cancel, deadline) -> Iterator["numpy.ndarray"]:  # noqa: F821
+    """The film's sound: the clips' own, or with a track the mix of both. Sound
+    "none" with a track leaves the track alone (the clips at volume 0)."""
+    blocks = _audio_blocks(clips, fps, between, skip, cancel, deadline)
+    if track is None:
+        return blocks
+    return _with_track(blocks, track, track["clip_gain"] if sound == "keep" else 0.0, cancel, deadline)
+
+
+def _add_audio_stream(out):
+    a_st = out.add_stream("aac", rate=SAMPLE_RATE)
+    a_st.codec_context.layout = "stereo"
+    return a_st
 
 
 def _timeline(clips, fps, size, between, skip, cancel, deadline):
@@ -357,13 +473,13 @@ def _finish(out) -> None:
         raise _JoinError("encode_failed")
 
 
-def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -> dict:
+def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress, track=None) -> dict:
     import av
     import numpy as np
     W, H = size
     between, sound, quality, skip = opts
     crf, preset = _QUALITY.get(quality, _QUALITY["original"])
-    has_audio = sound == "keep" and any(_has_audio(c["path"]) for c in clips)
+    has_audio = track is not None or (sound == "keep" and any(_has_audio(c["path"]) for c in clips))
     est = max(1, int(sum(c["seconds"] for c in clips) * fps))
     frames_out, last_pct = 0, -1
     try:
@@ -379,9 +495,8 @@ def _encode_join(clips, fps, size, opts, out_part, cancel, deadline, progress) -
         cc.options = {"crf": str(crf), "preset": preset}
         a_st = feed = None
         if has_audio:
-            a_st = out.add_stream("aac", rate=SAMPLE_RATE)
-            a_st.codec_context.layout = "stereo"
-            feed = _encode_audio(out, a_st, _audio_blocks(clips, fps, between, skip, cancel, deadline),
+            a_st = _add_audio_stream(out)
+            feed = _encode_audio(out, a_st, _sound_blocks(clips, fps, between, skip, sound, track, cancel, deadline),
                                  cancel, deadline)
         sound_s = 0.0
         tb = 1 / rate
@@ -476,11 +591,13 @@ def _copy_plan(clips):
             hi = min(keys, key=lambda k: abs(k - float(e)), default=None)
             if hi is None or abs(hi - float(e)) > tol:
                 raise _NoCopy("trim end is not a keyframe")
+        cl["copy_s"] = (hi if hi is not None else last_end) - lo
         plan.append((lo, hi))
     return plan, "a" in first
 
 
-def _copy_join(clips, plan, with_audio, out_part, cancel, deadline, progress) -> dict:
+def _copy_join(clips, plan, with_audio, out_part, cancel, deadline, progress,
+               sound="keep", track=None) -> dict:
     """Remux the clips' packets, no decode: pts/dts shifted to follow each other."""
     import av
     try:
@@ -491,6 +608,14 @@ def _copy_join(clips, plan, with_audio, out_part, cancel, deadline, progress) ->
         with _open_clip(clips[0]["path"]) as c0:
             ov = out.add_stream_from_template(c0.streams.video[0])
             oa = out.add_stream_from_template(c0.streams.audio[0]) if with_audio else None
+        feed, sound_s = None, 0.0
+        if track is not None:
+            # the picture's packets are copied; the sound is mixed and written anew beside them
+            spans = [{**cl, "start_s": lo, "end_s": hi, "seconds": cl["copy_s"]}
+                     for cl, (lo, hi) in zip(clips, plan)]
+            feed = _encode_audio(out, _add_audio_stream(out),
+                                 _sound_blocks(spans, spans[0]["fps"], "cut", False, sound, track, cancel, deadline),
+                                 cancel, deadline)
         t0, done = 0.0, 0.0
         total = sum(cl["seconds"] for cl in clips) or 1.0
         for cl, (lo, hi) in zip(clips, plan):
@@ -530,11 +655,15 @@ def _copy_join(clips, plan, with_audio, out_part, cancel, deadline, progress) ->
                         pk.dts += da
                         pk.stream = oa
                     out.mux(pk)
+                    while feed is not None and is_v and sound_s < t0 + t - lo:
+                        sound_s = next(feed, float("inf"))
             if v_hi is None:
                 raise _JoinError("decode_failed")
             t0 += v_hi - v_lo
             done += cl["seconds"]
             progress("join", min(99, int(done * 100 / total)))
+        for _ in feed or ():
+            pass
         _finish(out)
     except _av_errors():
         raise _JoinError("encode_failed")
@@ -651,6 +780,7 @@ def _run_join(data: dict, send, cancel: threading.Event) -> Optional[dict]:
         clips.append({"path": path, "start_s": s, "end_s": en, "fps": fps, "w": w, "h": h, "seconds": sec})
     if sum(c["seconds"] for c in clips) > MAX_TOTAL_S:
         raise _JoinError("too_long")
+    track = _track_of(data)
     fps = clips[0]["fps"] if 1 <= clips[0]["fps"] <= 120 else 24.0
     size = (max(2, clips[0]["w"] // 2 * 2), max(2, clips[0]["h"] // 2 * 2))
     part = out_final.with_name(out_final.name + ".part")
@@ -665,13 +795,13 @@ def _run_join(data: dict, send, cancel: threading.Event) -> Optional[dict]:
             if quality == "original" and between == "cut" and not skip:
                 try:
                     plan, has_a = _copy_plan(clips)
-                    info = _copy_join(clips, plan, has_a and sound == "keep", part,
-                                      cancel, deadline, progress)
+                    info = _copy_join(clips, plan, has_a and sound == "keep" and track is None, part,
+                                      cancel, deadline, progress, sound, track)
                 except _NoCopy as why:
                     diag.debug("[Comcon] join %s re-encodes: %s", job_id, why)
             if info is None:
                 info = _encode_join(clips, fps, size, (between, sound, quality, skip), part,
-                                    cancel, deadline, progress)
+                                    cancel, deadline, progress, track)
             if cancel.is_set():
                 raise _JoinError("cancelled")
             progress("save", 99)
@@ -684,12 +814,21 @@ def _run_join(data: dict, send, cancel: threading.Event) -> Optional[dict]:
             raise
     finally:
         _run_lock.release()
+    give_up = time.monotonic() + PREVIEW_TIMEOUT_S
+    preview = make_preview(out_final, lambda: cancel.is_set() or time.monotonic() > give_up)
+    if cancel.is_set():  # Stop while the copy was written: a stopped join saves nothing
+        for made in (preview_path(out_final), out_final):
+            try:
+                made.unlink()
+            except OSError:
+                pass
+        raise _JoinError("cancelled")
     progress("save", 100)
     secs = info["seconds"] if "seconds" in info else info["frames"] / fps
     return {"type": "VIDEO_JOIN_RESULT", "job_id": job_id, "ok": True, "filename": out_final.name,
             "subfolder": "", "folder_type": "output", "duration_s": round(secs, 3),
             "width": size[0], "height": size[1], "fps": round(fps, 3),
-            "size_bytes": out_final.stat().st_size, "error": None}
+            "size_bytes": out_final.stat().st_size, "preview_filename": preview, "error": None}
 
 
 def _join_thread(data: dict, send, cancel: threading.Event) -> None:

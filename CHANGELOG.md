@@ -1,6 +1,11 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.113] - 2026-12-27
+### Added
+- A joined video can have a sound track over the whole film: one sound file, a volume for it and for the clips' own sound, and a fade in and out. It starts again when it is shorter than the film.
+- A large joined video gets a second, smaller copy for watching in the app, so it starts sooner on a slow connection. Downloads and Media keep the full video, and deleting the video deletes the copy too.
+
 ## [2.3.112] - 2026-12-25
 ### Fixed
 - A joined video can start playing before it has fully arrived: its index is now at the start of the file, and its sound sits next to the picture it belongs to.

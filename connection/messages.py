@@ -43,6 +43,7 @@ from ..storage import _now
 from ..storage.jobs import update_local_job, delete_jobs_for_user, get_local_prompt_id
 from . import settings_thread
 from .tunnel import is_request_allowed, make_http_request
+from ..jobs.film_preview import trash_preview
 from .llm_door import (
     make_llm_request,
     is_llm_path_allowed,
@@ -1122,6 +1123,7 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
                     _s2t(p)
                     diag.info("[Comcon] IMAGE_DELETE moved to trash: %s", p)
                     record_trashed(iid)
+                    trash_preview(p, _s2t)
                     ws_send({
                         "type": "IMAGE_DELETE_RESULT",
                         "image_id": iid,
