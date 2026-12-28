@@ -554,6 +554,10 @@ async def _confirm_sign_in_for_this_worker(server_url: str, jwt: str, email: str
             old_ws.close()
         except Exception as exc:
             diag.debug("[Comcon] Could not close existing WS after sign-in -- will reconnect: %s", exc)
+    # 2.3.115: the panel reads "connecting" from this moment, not the last sign-in's answer
+    state.accepted_generation = -1
+    state.signed_out_here = False
+    state.set_connection_detail("connecting")
     state.connection_state = ConnectionState.ACTIVE
     state.ws_consecutive_failures = 0
     state.wake_event.set()
@@ -1498,6 +1502,7 @@ def register_routes():
         resp = {
             "tier": get_tier(),
             "connected": is_connected(),
+            "accepted": state.is_accepted(),
             # WHY the control link is (not) up, read
             # from the one authority the WS loop writes -- so the panel can say
             # "refused: clock off" / "removed from account" / "backend
@@ -1848,7 +1853,9 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
         # only the boolean leaves this handler
         linked = bool(cfg.get("worker_id") and cfg.get("user_email")) and not is_placeholder_token(
             cfg.get("worker_token", ""))
-        return _aio_web.json_response(pairing.public_state(request, linked, is_connected(), linked and _relogin_required))
+        return _aio_web.json_response(pairing.public_state(request, linked, is_connected(), linked and _relogin_required,
+                                                           accepted=state.is_accepted(), detail=state.connection_detail,
+                                                           email=cfg.get("user_email", "")))
 
     async def _handle_link(request):
         """POST /comcon/link -- the "Link and open dashboard" click: the link cookie a CONFIRMED sign-in left becomes this
@@ -1888,6 +1895,8 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
         end_sign_in()
 
         # Close the WS connection so the worker goes offline immediately.
+        state.signed_out_here = True
+        state.set_connection_detail("not_configured")
         # Set DISABLED so ws_loop doesn't reconnect with the placeholder token.
         state.connection_state = ConnectionState.DISABLED
         with state.ws_lock:

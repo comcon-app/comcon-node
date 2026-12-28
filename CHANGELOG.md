@@ -1,6 +1,20 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.115] - 2026-12-28
+### Changed
+- The sound track of a joined video takes its fade in and its fade out separately.
+- The Comcon panel shows where the connection stands: connecting, taking longer than usual, connected, reconnecting, or what went wrong and what to do. The dashboard button works once comcon.run has answered, and the panel shows which account the computer is signed in to.
+
+### Fixed
+- The logo dot turns green within about a second of connecting; it could stay red for up to 10 seconds after a sign-in.
+- After Sign out the logo dot no longer says the computer was removed from the account.
+
+## [2.3.114] - 2026-12-28
+### Fixed
+- The Comcon panel in ComfyUI says what went wrong instead of showing the welcome card or a single word: opened from another computer or by a computer name, a ComfyUI error, a Link click that was refused, and a sign-out that could not be saved.
+- A wrong password or a lost connection no longer empties the email field.
+
 ## [2.3.113] - 2026-12-27
 ### Added
 - A joined video can have a sound track over the whole film: one sound file, a volume for it and for the clips' own sound, and a fade in and out. It starts again when it is shorter than the film.

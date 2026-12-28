@@ -310,8 +310,11 @@ def _track_of(data: dict) -> Optional[dict]:
     path = _resolve(raw)
     if not _has_audio(path):
         raise _JoinError("decode_failed")
+    both = number("fade_s", 60)  # 2.3.113 app: one fade for both ends
     return {"path": path, "gain": number("track_volume", 100) / 100.0,
-            "clip_gain": number("clip_volume", 100) / 100.0, "fade_s": number("fade_s", 60)}
+            "clip_gain": number("clip_volume", 100) / 100.0,
+            "fade_in_s": number("fade_in_s", 60) if "fade_in_s" in raw else both,
+            "fade_out_s": number("fade_out_s", 60) if "fade_out_s" in raw else both}
 
 
 def _looped_audio(path, cancel, deadline) -> Iterator["numpy.ndarray"]:  # noqa: F821
@@ -343,9 +346,10 @@ def _looped_audio(path, cancel, deadline) -> Iterator["numpy.ndarray"]:  # noqa:
 def _with_track(blocks, track, clip_gain, cancel, deadline) -> Iterator["numpy.ndarray"]:  # noqa: F821
     """The clips' joined sound plus the track. The track fades in at the start and
     out at the end of the film; the same sum as the app's browser join. Only the
-    last fade-length is held back, to know where the film ends."""
+    last fade-out length is held back, to know where the film ends."""
     import numpy as np
-    fade = int(round(track["fade_s"] * SAMPLE_RATE))
+    fade_in = int(round(track["fade_in_s"] * SAMPLE_RATE))
+    fade_out = int(round(track["fade_out_s"] * SAMPLE_RATE))
     source = _looped_audio(track["path"], cancel, deadline)
     spare = np.zeros((2, 0), np.float32)
     own, under = spare, spare
@@ -353,12 +357,13 @@ def _with_track(blocks, track, clip_gain, cancel, deadline) -> Iterator["numpy.n
 
     def mix(a, b, start, total=None):
         gain = np.full(a.shape[1], track["gain"], np.float32)
-        if fade:
-            pos = np.arange(start, start + a.shape[1], dtype=np.float32)
-            env = np.minimum(1.0, pos / fade)
-            if total is not None:
-                env = np.minimum(env, (total - pos) / fade)
-            gain *= np.clip(env, 0.0, 1.0)
+        pos = np.arange(start, start + a.shape[1], dtype=np.float32)
+        env = np.ones(a.shape[1], np.float32)
+        if fade_in:
+            env = np.minimum(env, pos / fade_in)
+        if fade_out and total is not None:
+            env = np.minimum(env, (total - pos) / fade_out)
+        gain *= np.clip(env, 0.0, 1.0)
         return np.clip(a * clip_gain + b * gain, -1.0, 1.0).astype(np.float32)
 
     for blk in blocks:
@@ -368,7 +373,7 @@ def _with_track(blocks, track, clip_gain, cancel, deadline) -> Iterator["numpy.n
         own = np.concatenate([own, blk], axis=1)
         under = np.concatenate([under, spare[:, :n]], axis=1)
         spare = spare[:, n:]
-        ready = own.shape[1] - fade
+        ready = own.shape[1] - fade_out
         if ready > 0:
             yield mix(own[:, :ready], under[:, :ready], at)
             own, under = own[:, ready:], under[:, ready:]

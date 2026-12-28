@@ -264,6 +264,9 @@ VIDEO_JOIN_TRACK_FIELDS = {
     "track_volume": {"type": "int", "required": True},
     "clip_volume": {"type": "int", "required": True},
     "fade_s": {"type": "float", "required": True},
+    # 2.3.115: sent only when the two ends differ; they replace fade_s.
+    "fade_in_s": {"type": "float", "required": False},
+    "fade_out_s": {"type": "float", "required": False},
 }
 VIDEO_JOIN_CLIP_FIELDS = {
     "filename": {"type": "str", "required": True},

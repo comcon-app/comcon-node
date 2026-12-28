@@ -26,6 +26,7 @@ import { app } from "../../scripts/app.js";
 import { comconLog } from "./comcon_log.js";
 import { DEFAULT_DASHBOARD_ORIGIN } from "./dashboard_origin.js";
 import { mustSignInAgain, signInStep, waitForSignIn } from "./pair_state.js";
+import { WAIT_POLL_MS, linkState, linkTooltip, linkTracker } from "./link_state.js";
 
 // ---------------------------------------------------------------------------
 // Comcon C-mark logo — official favicon path, steel-blue gradient fill
@@ -59,9 +60,14 @@ const CMARK_URL_MASK = `url("data:image/svg+xml,${encodeURIComponent(CMARK_SVG_M
 // ---------------------------------------------------------------------------
 
 let _dashboardUrl    = "";   // populated on setup() from /comcon/status
-let _connectionDetail = "";  // why the link is (not) up
 let _bootAutostart = null;   // NODE-BOOT-AUTOSTART: /comcon/status boot_autostart block
-let _connected       = null;   // null = initial/unknown, true = connected, false = disconnected
+// 2.3.115: what the node last said about the link; linkState() turns it into the dot, the words and the button.
+let _facts           = { known: false, reachable: true, signedIn: false, accepted: false, detail: "", relogin: false };
+let _email           = "";     // the account, shown only to a browser the node gave it to
+const _tracker       = linkTracker();
+let _view            = linkState(_facts);
+let _waitTimer       = null;   // the 1 s read while a connection is being made
+let _reading         = false;
 let _updateAvailable = false;
 let _loggedIn        = false;
 let _overlayEl       = null;
@@ -133,60 +139,70 @@ function isIpHost(hostname) {
     return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.startsWith("[");
 }
 
-// Returns false when the node refuses this page (the panel shows why).
-async function fetchStatus() {
+// The node said no, or answered with an error: the card that says so. A 403 with a policy is not "not responding"
+// -- the page was opened from another computer, or through a name the node cannot trust (e.g. a hostname:
+// DNS-rebinding defence). Say how to reach it instead. Always false, so no caller draws another card over it.
+async function showRefusal(r, draw) {
+    let message = "ComfyUI is not responding. Make sure ComfyUI is running and the Comcon node is installed.";
+    let card = null;
+    if (r.status === 403) {
+        let body = null;
+        try { body = await r.json(); } catch (_) { body = null; }
+        if (body && (body.policy === "PAGE" || body.policy === "PAIR")) {   // PAIR: pair/state says it
+            if (isIpHost(location.hostname) || location.hostname === "localhost") {
+                // Another computer, or a container (localhost there is not this machine): the panel answers only on its own.
+                card = [STATE_REMOTE, { url: `${DEFAULT_DASHBOARD_ORIGIN}/dashboard` }];
+            } else {
+                const port = location.port || (location.protocol === "https:" ? "443" : "80");
+                message = `Open ComfyUI at http://localhost:${port} (or this machine's IP address) to use Comcon. ` +
+                    "For your security the Comcon panel does not work through a hostname.";
+            }
+        }
+    }
+    if (draw && _overlayEl) renderOverlayState(...(card || [STATE_ERROR, { message }]));
+    updateStatusDot();
+    return false;
+}
+
+// Returns "unpaired" when this browser has no session, false when the node refused or failed (the card is shown).
+// `draw`: only opening the panel may put a card there. The 10 s check must not wipe a form someone is typing in.
+async function fetchStatus(draw = false) {
     try {
         const r = await fetch("/comcon/status");
         if (r.status === 401) {
             // every panel route needs this browser's session (2.3.90: only from a sign-in here + the Link click);
             // pair/state says, with no account detail, whether this worker is linked and connected (the logo dot)
             try {
-                const ps = await fetch("/comcon/pair/state").then(r2 => r2.json());
+                const r2 = await fetch("/comcon/pair/state");
+                if (!r2.ok) {
+                    _facts = { ..._facts, known: false, reachable: true };
+                    return await showRefusal(r2, draw);
+                }
+                const ps = await r2.json();
                 _workerLinked = ps.linked === true;
-                _connected = typeof ps.connected === "boolean" ? ps.connected : null;
                 _reloginRequired = ps.relogin === true;
+                _email = ps.email || "";
+                _facts = { known: true, reachable: true, signedIn: ps.linked === true || ps.link === true,
+                           accepted: ps.accepted === true, detail: ps.detail || "", relogin: _reloginRequired, canRetry: false };
             } catch (_) {
                 if (_workerLinked === null) _workerLinked = false;
-                _connected = null;
+                _facts = { ..._facts, known: false };
             }
             _paired = false;
             updateStatusDot();
-            return false;
+            return "unpaired";
         }
-        if (!r.ok) {
-            // A 403 with {"policy":"PAGE"} is not "not responding" -- this page was opened
-            // through a name the node cannot trust (e.g. a hostname: DNS-rebinding
-            // defence). Say how to reach it instead.
-            let message = "ComfyUI is not responding. Make sure ComfyUI is running and the Comcon node is installed.";
-            if (r.status === 403) {
-                let body = null;
-                try { body = await r.json(); } catch (_) { body = null; }
-                if (body && body.policy === "PAGE") {
-                    if (isIpHost(location.hostname)) {
-                        // Another computer on the network: the node answers the panel only on its own machine.
-                        if (_overlayEl) renderOverlayState(STATE_REMOTE, { url: `${DEFAULT_DASHBOARD_ORIGIN}/dashboard` });
-                        updateStatusDot();
-                        return false;
-                    }
-                    const port = location.port || (location.protocol === "https:" ? "443" : "80");
-                    message = `Open ComfyUI at http://localhost:${port} (or this machine's IP address) to use Comcon. ` +
-                        "For your security the Comcon panel does not work through a hostname.";
-                }
-            }
-            if (_overlayEl) {
-                renderOverlayState(STATE_ERROR, { message });
-            }
-            updateStatusDot();
-            return false;
-        }
+        if (!r.ok) return await showRefusal(r, draw);
         const d = await r.json();
         _paired = true;
         _dashboardUrl    = d.dashboard_url    || "";
-        _connected       = d.connected        || false;
-        _connectionDetail = d.connection_detail || "";
         _updateAvailable = d.update_available || false;
         _loggedIn        = d.logged_in        || false;
         _reloginRequired = d.relogin_required === true;
+        _email           = d.user_email || "";
+        // logged_in is false too while the server cannot be reached; a stored account still means signed in
+        _facts = { known: true, reachable: true, signedIn: _loggedIn || !!_email, accepted: d.accepted === true,
+                   detail: d.connection_detail || "", relogin: _reloginRequired };
         if (d.telemetry_enabled !== undefined) _telemetryEnabled = d.telemetry_enabled;
         if (d.boot_autostart) _bootAutostart = d.boot_autostart;
         // Toggle brand dot badge on sidebar icon
@@ -194,14 +210,15 @@ async function fetchStatus() {
         if (dot) dot.style.display = _updateAvailable ? "block" : "none";
         updateStatusDot();
     } catch (_) {
-        // Node not ready yet — will retry on next poll
+        // ComfyUI did not answer (restarting, or not ready yet) — will retry on next poll
+        _facts = { ..._facts, reachable: false };
         updateStatusDot();
     }
 }
 
 // Human text for the node's single connection
 // authority (state.connection_detail, served by /comcon/status).
-const CONNECTION_DETAIL_TEXT = {
+export const CONNECTION_DETAIL_TEXT = {
     connecting:           "Connecting to comcon.run…",
     backend_unreachable:  "Can't reach comcon.run — retrying automatically.",
     auth_rejected:        "comcon.run refused this worker's credentials. Log in again from this panel.",
@@ -210,28 +227,92 @@ const CONNECTION_DETAIL_TEXT = {
     not_registered:       "This worker isn't linked to an account. Log in from this panel.",
     removed_from_account: "This worker was removed from your account. Re-add it from the dashboard.",
     not_configured:       "Not logged in. Log in from this panel to connect.",
+    secondary_instance:   "Another ComfyUI on this computer holds the Comcon connection.",
     // core/config.INSECURE_SERVER_MESSAGE (pinned equal by test_nodepub_secure_server.py)
     insecure_server:      "Comcon needs a secure (https) server address. Check server_url in comcon_config.json.",
     loop_restarting:      "Connection restarting…",
 };
 
+const DOT_COLORS = { green: "#22c55e", amber: "#f59e0b", red: "#ef4444", grey: "#6b7280" };
+
+// The one painter: the logo dot, its tooltip and the open card all show the same view.
 function updateStatusDot() {
+    _view = _tracker.read({ ..._facts, texts: CONNECTION_DETAIL_TEXT });
+    paintCard();
+    keepWatching();
     const dot = document.getElementById("cc-status-dot");
     if (!dot) return;
-    dot.title = _connected === true ? "" : (CONNECTION_DETAIL_TEXT[_connectionDetail] || "Disconnected from comcon.run");
-    if (_connected === true) {
-        // Connected — green (green connected, red disconnected, grey only while unknown)
-        dot.style.display = "block";
-        dot.style.background = "#22c55e";
-    } else if (_connected === false) {
-        // Disconnected — show red
-        dot.style.display = "block";
-        dot.style.background = "#ef4444";
-    } else {
-        // null — boot/unknown — show grey
-        dot.style.display = "block";
-        dot.style.background = "#6b7280";
+    dot.title = linkTooltip(_view, _facts.detail, CONNECTION_DETAIL_TEXT);
+    dot.style.display = "block";
+    dot.style.background = DOT_COLORS[_view.dot];
+    dot.classList.toggle("cc-dot-busy", _view.dot === "amber");
+}
+
+// Read every second while a connection is being made; the 10 s poll does the rest.
+function keepWatching() {
+    if (_view.waiting && _waitTimer === null) {
+        _waitTimer = setInterval(async () => {
+            if (_reading) return;
+            _reading = true;
+            try { await fetchStatus(); } finally { _reading = false; }
+        }, WAIT_POLL_MS);
+    } else if (!_view.waiting && _waitTimer !== null) {
+        clearInterval(_waitTimer);
+        _waitTimer = null;
     }
+}
+
+// A card's status block and main button. `own` is the card's own button: its words and what a press does.
+function buildLinkStatus(el, own, account) {
+    const head = document.createElement("div");
+    head.className = "cc-link-head";
+    head.setAttribute("role", "status");
+    const body = document.createElement("div");
+    body.className = "cc-auth-body-text cc-link-body";
+    const who = document.createElement("div");
+    who.className = "cc-link-account";
+    const btn = document.createElement("button");
+    btn.className = "cc-btn-primary cc-link-main";
+    btn.addEventListener("click", async () => {
+        if (_view.button === "ready") await own.press(btn);
+        else if (_view.button === "login") showLoginForm("login");
+        else if (_view.button === "retry") {
+            try { await fetch("/comcon/reconnect", { method: "POST" }); } catch (_) {}
+            await fetchStatus();
+        }
+    });
+    el.append(head, body, who, btn);
+    el._ccLink = { head, body, who, btn, own, account };
+    paintOne(el._ccLink);
+}
+
+// Written only on a change: a screen reader hears each state once, and focus stays put.
+function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
+
+function paintOne({ head, body, who, btn, own, account }) {
+    const v = _view;
+    setText(head, v.title);
+    head.style.setProperty("--cc-dot", DOT_COLORS[v.dot]);
+    head.style.display = v.title ? "" : "none";
+    setText(body, v.body);
+    body.style.display = v.body ? "" : "none";
+    const email = account ? _email : "";
+    const line = email ? `Signed in as ${email}` : "";
+    setText(who, line);
+    who.style.display = line ? "" : "none";
+    const label = v.button === "busy" ? v.busyLabel
+        : v.button === "retry" ? "Try now"
+        : v.button === "login" ? "Log in again"
+        : own.label;
+    setText(btn, label);
+    btn.classList.toggle("cc-busy", v.button === "busy");
+    btn.disabled = v.button === "busy" || v.button === "off" || btn.dataset.pressed === "1";
+    btn.style.display = v.button === "none" ? "none" : "";
+}
+
+function paintCard() {
+    const card = _overlayEl?.firstElementChild;
+    if (card?._ccLink) paintOne(card._ccLink);
 }
 
 // ---------------------------------------------------------------------------
@@ -302,6 +383,25 @@ function injectStyles() {
             background: #6b7280;
             border: 1px solid var(--p-surface-ground, #1a1a1a);
         }
+        #cc-status-dot.cc-dot-busy { animation: cc-pulse 1.2s ease-in-out infinite; }
+        @keyframes cc-pulse { 50% { opacity: 0.35; } }
+
+        /* ── Connection state on a card (link_state.js) ────────── */
+        .cc-link-head { font-size: 17px; font-weight: 600; color: #fff; line-height: 1.35; }
+        .cc-link-head::before {
+            content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+            margin-right: 8px; vertical-align: middle; background: var(--cc-dot, #6b7280);
+        }
+        .cc-link-account { font-size: 12px; color: #999; overflow-wrap: anywhere; max-width: 300px; }
+        .cc-btn-primary:disabled, .cc-btn-primary:disabled:hover { background: #232a36; color: #8a93a3; cursor: default; }
+        .cc-btn-primary.cc-busy::before {
+            content: ""; display: inline-block; width: 13px; height: 13px; margin-right: 8px; vertical-align: -2px;
+            border: 2px solid #4a5366; border-top-color: ${BRAND_TEXT}; border-radius: 50%;
+            animation: cc-spin 0.7s linear infinite;
+        }
+        @media (prefers-reduced-motion: reduce) {
+            #cc-status-dot.cc-dot-busy, .cc-btn-primary.cc-busy::before { animation: none; }
+        }
 
         /* ── Overlay — narrow drawer (auth states) ─────────────── */
         .cc-overlay {
@@ -309,6 +409,8 @@ function injectStyles() {
             top: 0;
             left: var(--cc-comfy-sidebar-w, 64px);
             width: 400px;
+            max-width: calc(100vw - var(--cc-comfy-sidebar-w, 64px));
+            box-sizing: border-box;
             height: 100%;
             z-index: 99999;
             background: #1a1a1a;
@@ -725,10 +827,10 @@ function buildVerifyEmailState(email) {
     return el;
 }
 
-function buildLoadingState(text = "Connecting to Comcon…") {
+function buildLoadingState(text = "Signing in…") {
     const el = document.createElement("div");
     el.className = "cc-loading-state";
-    el.innerHTML = `<div class="cc-loading-dot"></div><div>${text}</div>`;
+    el.innerHTML = `<div class="cc-loading-dot"></div><div>${text}</div><div>Checking your account.</div>`;
     return el;
 }
 
@@ -745,10 +847,10 @@ function renderOverlayState(nextState, opts = {}) {
             _overlayEl.appendChild(buildExpiredState());
             break;
         case STATE_LOGIN:
-            _overlayEl.appendChild(buildAuthForm("login", opts && opts.error));
+            _overlayEl.appendChild(buildAuthForm("login", opts && opts.error, opts && opts.email));
             break;
         case STATE_REGISTER:
-            _overlayEl.appendChild(buildAuthForm("register", opts && opts.error));
+            _overlayEl.appendChild(buildAuthForm("register", opts && opts.error, opts && opts.email));
             break;
         case STATE_VERIFY:
             _overlayEl.appendChild(buildVerifyEmailState(opts && opts.email));
@@ -821,12 +923,15 @@ async function openOverlay() {
 
 // The one choice of what the open overlay shows: the pairing box, the sign-in states, else the Comcon card.
 async function showForCurrentState() {
-    if (await fetchStatus() === false) {
-        if (_paired === false) renderOverlayState(await _unpairedState());
+    const status = await fetchStatus(true);
+    if (status === false) return;                       // refused or failed: its card is on screen
+    if (status === "unpaired") {
+        renderOverlayState(await _unpairedState());
         return;
     }
 
-    if (!_loggedIn) {
+    // logged_in is false while the server is out of reach: that computer gets its card, which says so
+    if (!_facts.signedIn || _reloginRequired) {
         try {
             const sr = await fetch("/comcon/status").then(r => r.json());
             if (sr.user_email) {
@@ -876,7 +981,7 @@ function closeOverlay() {
 }
 
 
-function buildAuthForm(defaultTab = "login", initialError = "") {
+function buildAuthForm(defaultTab = "login", initialError = "", initialEmail = "") {
     let isRegister = defaultTab === "register" || defaultTab === "signup";
 
     const wrap = document.createElement("div");
@@ -900,6 +1005,7 @@ function buildAuthForm(defaultTab = "login", initialError = "") {
     emailInput.type = "email";
     emailInput.placeholder = "Email";
     emailInput.autocomplete = "email";
+    emailInput.value = initialEmail || "";
 
     const passInput = document.createElement("input");
     passInput.className = "cc-auth-input";
@@ -982,6 +1088,7 @@ function buildAuthForm(defaultTab = "login", initialError = "") {
             });
             if (outcome === "gone") return;                 // the panel already left this form
             if (outcome === "signed_in") {
+                await fetchStatus();
                 renderOverlayState(await _unpairedState());
                 return;
             }
@@ -1082,7 +1189,7 @@ function buildAuthForm(defaultTab = "login", initialError = "") {
             if (!r.ok) {
                 renderOverlayState(
                     _isRegister ? STATE_REGISTER : STATE_LOGIN,
-                    { error: d.error || d.detail || "Something went wrong. Please try again." }
+                    { error: d.error || d.detail || "Something went wrong. Please try again.", email }
                 );
                 return;
             }
@@ -1094,6 +1201,7 @@ function buildAuthForm(defaultTab = "login", initialError = "") {
 
             if (d.link) {
                 _relink = d.relink === true;
+                await fetchStatus();
                 renderOverlayState(d.code ? STATE_PAIR : STATE_LINK);   // the code only for a never-linked LAN worker
                 return;
             }
@@ -1103,7 +1211,7 @@ function buildAuthForm(defaultTab = "login", initialError = "") {
         } catch (err) {
             renderOverlayState(
                 _isRegister ? STATE_REGISTER : STATE_LOGIN,
-                { error: "Could not reach server. Check your connection." }
+                { error: "Could not reach server. Check your connection.", email }
             );
         }
     }
@@ -1196,19 +1304,12 @@ function buildLinkState() {
     const el = document.createElement("div");
     el.className = "cc-auth-panel";
     el.appendChild(_logoRow());
-    if (_relink) {                                  // linked before this sign-in: the server re-linked it already
-        const line = document.createElement("div");
-        line.className = "cc-auth-body-text";
-        line.textContent = LINK_COPY.linked;
-        el.appendChild(line);
-    }
-    const btn = document.createElement("button");
-    btn.className = "cc-btn-primary";
-    btn.textContent = _relink ? "Open dashboard" : LINK_COPY.button;
-    btn.addEventListener("click", async () => {
+    async function press(btn) {
+        btn.dataset.pressed = "1";
         btn.disabled = true;
         const tab = window.open("", "_blank");          // inside the click, so no popup blocker; filled in below
         if (tab) tab.opener = null;
+        let why = "Sign-in failed. Please try again.";
         try {
             const r = await fetch("/comcon/link", { method: "POST" });
             if (r.ok) {
@@ -1218,15 +1319,15 @@ function buildLinkState() {
                 closeOverlay();                 // linked: the panel shows Open dashboard next time
                 return;
             }
-        } catch (_) { /* back to the sign-in */ }
+        } catch (_) { why = "Could not reach server. Check your connection."; }
         if (tab) tab.close();
-        renderOverlayState(STATE_WELCOME);
-    });
-    el.appendChild(btn);
+        renderOverlayState(STATE_LOGIN, { error: why });
+    }
+    buildLinkStatus(el, { label: _relink ? "Open dashboard" : LINK_COPY.button, press }, true);
     const signOut = document.createElement("button");
     signOut.className = "cc-btn-secondary";
     signOut.textContent = LINK_COPY.signOut;
-    signOut.addEventListener("click", async () => { _dropLink(); renderOverlayState(await _unpairedState()); });
+    signOut.addEventListener("click", async () => { _dropLink(); await fetchStatus(); renderOverlayState(await _unpairedState()); });
     el.appendChild(signOut);
     return el;
 }
@@ -1239,14 +1340,13 @@ function buildLinkedState() {
     const line = document.createElement("div");
     line.className = "cc-auth-body-text";
     line.textContent = LINK_COPY.linked;
-    const open = document.createElement("button");
-    open.className = "cc-btn-primary";
-    open.textContent = "Open dashboard";
-    open.addEventListener("click", () => { window.open(dashboardHref(), "_blank", "noopener,noreferrer"); });
+    el.appendChild(line);
+    buildLinkStatus(el, { label: "Open dashboard",
+                          press: () => { window.open(dashboardHref(), "_blank", "noopener,noreferrer"); } }, false);
     const note = document.createElement("div");
     note.className = "cc-auth-note";
     note.textContent = LINK_COPY.unlink;
-    el.append(line, open, note);
+    el.appendChild(note);
     return el;
 }
 
@@ -1301,7 +1401,7 @@ function buildPairState() {
                 _paired = true;
                 let linkWaits = false;
                 try { linkWaits = (await fetch("/comcon/pair/state").then(r2 => r2.json())).link === true; } catch (_) {}
-                if (linkWaits) { renderOverlayState(STATE_LINK); return; }   // then "Link and open dashboard"
+                if (linkWaits) { await fetchStatus(); renderOverlayState(STATE_LINK); return; }   // then "Link and open dashboard"
                 await showForCurrentState();
                 return;
             }
@@ -1336,16 +1436,7 @@ function buildHomeState() {
     el.className = "cc-auth-panel";
     el.appendChild(_logoRow());
 
-    const linked = document.createElement("div");
-    linked.className = "cc-auth-body-text";
-    linked.textContent = LINK_COPY.linked;
-    el.appendChild(linked);
-
-    const open = document.createElement("button");
-    open.className = "cc-btn-primary";
-    open.textContent = "Open dashboard";
-    open.addEventListener("click", () => { void openDashboardTab(); });
-    el.appendChild(open);
+    buildLinkStatus(el, { label: "Open dashboard", press: () => { void openDashboardTab(); } }, true);
 
     const signOut = document.createElement("button");
     signOut.className = "cc-btn-secondary";
@@ -1353,11 +1444,21 @@ function buildHomeState() {
     signOut.addEventListener("click", async () => {
         // as in 2.3.88: Sign out signs this worker out of the account (the worker goes offline, keeps its machine
         // identity; signing in again re-links it) and ends every browser session here (auth/logout)
-        try { await fetch("/comcon/auth/logout", { method: "POST" }); } catch (_) {}
+        let failed = "";
+        try {
+            const r = await fetch("/comcon/auth/logout", { method: "POST" });
+            if (r.status >= 500) {
+                failed = "Something went wrong. Please try again.";
+                failed = (await r.json()).error || failed;   // the node's own sentence: what to do about it
+            }
+        } catch (_) { /* no answer, or no JSON in it */ }
         try { await fetch("/comcon/unpair", { method: "POST" }); } catch (_) {}
         _paired = false;
         _loggedIn = false;
-        renderOverlayState(await _unpairedState());
+        _email = "";
+        await fetchStatus();
+        if (failed) renderOverlayState(STATE_LOGIN, { error: failed });
+        else renderOverlayState(await _unpairedState());
     });
     el.appendChild(signOut);
 

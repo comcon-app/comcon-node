@@ -872,6 +872,7 @@ def _handle_message(ws, raw: str, parsed=None) -> None:
         tier = data.get("tier", "free")
         set_cached_tier(tier)
         state.tunnel_chunks = _parse_tunnel_chunks(data.get("tunnel_chunks"))
+        state.accepted_generation = state.ws_generation
         diag.debug("[Comcon] HELLO_ACK received -- tier cached as '%s'", tier)
         # The ONE startup line, written once per process when the server
         # ACCEPTED this machine. An open socket is not acceptance: a refused

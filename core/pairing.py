@@ -397,16 +397,20 @@ def set_cookie(resp: Any, token: str) -> None:
 
 
 def public_state(request: Any = None, linked: bool = False, connected: bool = False,
-                 relogin: bool = False) -> dict:
-    """All a page without a session may learn: whether this worker is linked and connected to comcon.run (the logo
-    dot; no e-mail, no account), whether the server asks this worker to sign in again, and this
-    browser's OWN step -- paired, a confirmed sign-in waiting for its Link click, the code asked for. Booleans only; issues nothing."""
+                 relogin: bool = False, accepted: bool = False, detail: str = "", email: str = "") -> dict:
+    """All a page without a session may learn: whether this worker is linked and connected to comcon.run, whether the
+    server answered it and why not (``detail``, a fixed code word), whether it asks for a new sign-in, and this
+    browser's OWN step -- paired, a confirmed sign-in waiting for its Link click, the code asked for. Issues nothing.
+    The e-mail goes only to the browser that just signed in (it holds the link cookie and needs no code)."""
+    state = {"linked": bool(linked), "connected": bool(connected), "paired": False, "link": False, "code": False,
+             "relink": False, "relogin": bool(relogin), "accepted": bool(accepted), "detail": str(detail or "")}
     if request is None:
-        return {"linked": bool(linked), "connected": bool(connected), "paired": False, "link": False, "code": False,
-                "relink": False, "relogin": bool(relogin)}
-    return {"linked": bool(linked), "connected": bool(connected), "paired": has_session(request),
-            "link": has_link(request), "code": link_needs_code(request), "relink": link_is_relink(request),
-            "relogin": bool(relogin)}
+        return state
+    state.update(paired=has_session(request), link=has_link(request), code=link_needs_code(request),
+                 relink=link_is_relink(request))
+    if email and state["link"] and not state["code"]:
+        state["email"] = email
+    return state
 
 
 # --- tests --------------------------------------------------------------------------------------------------------

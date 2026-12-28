@@ -613,10 +613,13 @@ _insecure_logged = False
 
 
 def _not_connected_detail(cfg: dict) -> str:
-    """Why a config does not connect: "insecure_server" when the user is signed in
+    """Why a config does not connect: "secondary_instance" when another ComfyUI on
+    this machine holds the connection, "insecure_server" when the user is signed in
     but server_url is not https (refused since 2.3.68), else "not_configured".
     The insecure case is logged once with the reason."""
     global _insecure_logged
+    if SECONDARY_INSTANCE:
+        return "secondary_instance"
     url = str(cfg.get("server_url") or "").strip()
     if url and not is_placeholder_token(cfg.get("worker_token")) and not server_url_is_secure(url):
         if not _insecure_logged:
@@ -748,6 +751,7 @@ def ws_loop() -> None:
     if transport == "poll":
         diag.info("[Comcon] Transport: forced poll-only mode.")
         state.connection_state = ConnectionState.ACTIVE
+        state.set_connection_detail("polling")
         poll_loop(forced=True)
         return "poll_exited"
 
@@ -761,6 +765,7 @@ def ws_loop() -> None:
         if transport == "auto":
             diag.info("[Comcon] Falling back to polling transport.")
             state.connection_state = ConnectionState.ACTIVE
+            state.set_connection_detail("polling")
             # No websocket-client installed, so the control WS can never come up
             # to yield to: keep polling regardless of a stale state.connected.
             poll_loop(forced=True)
@@ -803,7 +808,7 @@ def ws_loop() -> None:
                 _dormant_logged = False
                 state.set_connection_detail("connecting")
                 diag.debug("[Comcon] Config now valid. Transitioning to ACTIVE.")
-            elif not SECONDARY_INSTANCE:
+            else:
                 state.set_connection_detail(_not_connected_detail(cfg))
             continue
 
@@ -1154,7 +1159,7 @@ def ws_loop() -> None:
             # Connection was established then lost — reset failures, stay ACTIVE
             if state.connection_state == ConnectionState.DISABLED:
                 # FORCE_LOGOUT/kick: the loop's DISABLED gate takes over.
-                state.set_connection_detail("removed_from_account")
+                state.set_connection_detail("not_configured" if state.signed_out_here else "removed_from_account")
                 continue
             state.set_connection_detail("connecting")
             consecutive_failures = 0

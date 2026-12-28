@@ -68,6 +68,8 @@ def poll_loop(forced: bool = False) -> None:
                 time.sleep(5)
                 poll_cycles += 1
                 continue
+            if forced:
+                state.set_connection_detail("polling")   # a sign-in resets it to "connecting"
 
             if not registry_sync_started:
                 # the same registry sync the WS

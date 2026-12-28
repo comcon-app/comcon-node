@@ -48,6 +48,9 @@ __all__ = [
     "connection_detail_since",
     "set_connection_detail",
     "ws_generation",
+    "accepted_generation",
+    "signed_out_here",
+    "is_accepted",
     # Update / version state (set by HELLO_ACK)
     "update_available",
     "latest_version",
@@ -82,7 +85,7 @@ __all__ = [
 # Version + logger
 # ---------------------------------------------------------------------------
 
-COMCON_VERSION = "2.3.113"
+COMCON_VERSION = "2.3.115"
 
 diag = logging.getLogger("comcon_node")
 
@@ -243,6 +246,10 @@ connection_detail_since: float = 0.0     # time.time() of the last change
 # race where the previous connection's keepalive exited a moment after the new
 # connection's guard saw it alive, leaving the new socket unwatched).
 ws_generation: int = 0
+# 2.3.115: the ws_generation whose hello the server answered (HELLO_ACK); -1 = none.
+accepted_generation: int = -1
+# 2.3.115: this computer's own Sign out closed the link (not a removal from the account).
+signed_out_here: bool = False
 
 
 def set_connection_detail(detail: str) -> None:
@@ -503,6 +510,11 @@ def drain_pending_http_responses(max_age_s: float):
 
 def is_connected() -> bool:
     return connected
+
+
+def is_accepted() -> bool:
+    """The server took this computer on the open socket. An open socket alone is not acceptance."""
+    return connected and accepted_generation == ws_generation
 
 
 def note_uncaught_exception(exc_type) -> bool:
