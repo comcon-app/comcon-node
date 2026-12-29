@@ -48,6 +48,7 @@ from ..core.comfy_http import comfy_url
 from . import render_start
 from . import preview_frames
 from . import memory_release
+from . import result_files
 from .metadata import _extract_ksamplers, _embed_metadata_in_outputs
 from .fetch import poll_fetch_job, poll_post_result
 from . import error_codes
@@ -759,6 +760,9 @@ def monitor_comfyui_ws(
     stopped_in_comfyui = interrupted.is_set() and not output_filenames and not error_msg
     if stopped_in_comfyui:
         error_msg.append("Stopped in ComfyUI")
+    if not error_msg and result_files.drop_deleted(output_filenames, output_files):
+        error_msg.append(result_files.FILE_DELETED)
+        result_files.forget_cached_results(port)
     if output_filenames and not error_msg:
         # Count the images this run made (gated on the telemetry state inside).
         try:
@@ -894,6 +898,10 @@ def poll_history_for_completion(
                     filenames = [f["filename"] for f in files_meta]
                     status = entry.get("status", {})
                     if status.get("completed"):
+                        if result_files.drop_deleted(filenames, files_meta):
+                            result_files.forget_cached_results(port)
+                            _report_failed(server_url, worker_token, job_id, result_files.FILE_DELETED)
+                            return
                         _facts, _facts_col = _facts_of_finished_job(
                             _job_meta, files_meta, only_loaded=bool(loaded_files) and not files_meta)
                         # Persist result locally before sending
@@ -922,6 +930,19 @@ def poll_history_for_completion(
             diag.debug("[Comcon-Monitor] History poll error: %s", exc)
         time.sleep(3)
     diag.warning("[Comcon-Monitor] Timed out waiting for prompt %s", prompt_id)
+
+
+def _report_failed(server_url: str, worker_token: str, job_id: str, reason: str) -> None:
+    try:
+        update_local_job(str(job_id), status="failed", result_status="failed",
+                         error_message=reason, completed_at=_now())
+    except Exception as e:
+        diag.warning("[Comcon-Monitor] Failed to persist local failure for job %s: %s", job_id, e)
+    if _cancel_was_requested(str(job_id)):
+        _close_cancelled(job_id, [])
+    else:
+        poll_post_result(server_url, worker_token, job_id, status="failed",
+                         result_json=json.dumps({"error": reason}))
 
 
 def _chain_next_job(

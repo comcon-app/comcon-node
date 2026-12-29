@@ -1,6 +1,11 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.116] - 2026-12-29
+### Fixed
+- A run whose result file was deleted meanwhile (ComfyUI answers an unchanged workflow with the earlier file) is no longer shown as done with a picture that can't be opened. It says "The file of this result was deleted. Run it again.", and running again makes the file again.
+- With ComfyUI stopped and its page still open, the Comcon panel says ComfyUI is not responding instead of showing the welcome card.
+
 ## [2.3.115] - 2026-12-28
 ### Changed
 - The sound track of a joined video takes its fade in and its fade out separately.

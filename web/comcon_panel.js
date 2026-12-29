@@ -139,11 +139,13 @@ function isIpHost(hostname) {
     return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.startsWith("[");
 }
 
+const NOT_RESPONDING = "ComfyUI is not responding. Make sure ComfyUI is running and the Comcon node is installed.";
+
 // The node said no, or answered with an error: the card that says so. A 403 with a policy is not "not responding"
 // -- the page was opened from another computer, or through a name the node cannot trust (e.g. a hostname:
 // DNS-rebinding defence). Say how to reach it instead. Always false, so no caller draws another card over it.
 async function showRefusal(r, draw) {
-    let message = "ComfyUI is not responding. Make sure ComfyUI is running and the Comcon node is installed.";
+    let message = NOT_RESPONDING;
     let card = null;
     if (r.status === 403) {
         let body = null;
@@ -927,6 +929,12 @@ async function showForCurrentState() {
     if (status === false) return;                       // refused or failed: its card is on screen
     if (status === "unpaired") {
         renderOverlayState(await _unpairedState());
+        return;
+    }
+
+    // ComfyUI stopped with its page still open: nothing is known, so never the welcome card
+    if (_facts.reachable === false && (!_facts.signedIn || _reloginRequired)) {
+        renderOverlayState(STATE_ERROR, { message: NOT_RESPONDING });
         return;
     }
 
