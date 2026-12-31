@@ -73,11 +73,11 @@ jobs:
           for i in $(seq 45); do grep -q "stand-in] result" server.log && break; sleep 2; done
           cat server.log
           ls -la ComfyUI/output
-      - name: Stop and Restart from the dashboard, delete to Trash
+      - name: Restart from the dashboard
         continue-on-error: true
         run: |
           f=$(ls ComfyUI/output | grep comcon | head -1); echo "file: $f"
-          curl -s -X POST http://127.0.0.1:9999/_send -H 'content-type: application/json' -d '{"type":"WORKER_STOP","action":"restart"}'; echo
+          curl -s -X POST http://127.0.0.1:9999/_send -H 'content-type: application/json' -d '{"type":"WORKER_STOP","intent":"restart"}'; echo
           sleep 30
           curl -s -o /dev/null -w "ComfyUI after restart: %{http_code}\n" http://127.0.0.1:8188/system_stats || true
           lsof -nP -iTCP -sTCP:LISTEN | grep -i python || true
