@@ -43,6 +43,7 @@ from ..core.backends import WS_BACKEND, get_websocket_client_module
 from ..core import state
 from ..core import console as _console
 from . import protocol as _protocol
+from . import tls_lock as _tls_lock
 from ..storage import log_local
 from .handshake import build_and_send_hello, sync_object_info, learn_worker_id_from_ack, resolve_worker_hostname
 from .messages import _handle_message
@@ -514,7 +515,7 @@ def _force_close_stale_ws():
     if ws is None:
         return
     try:
-        ws.close()
+        state.close_ws(ws)
     except Exception as exc:
         diag.debug("[Comcon] Error closing stale WS during half-open teardown: %s", exc)
 
@@ -891,6 +892,8 @@ def ws_loop() -> None:
         force_dormant = [False]
 
         def _on_open(ws):
+            # Before anything sends on this socket.
+            _tls_lock.protect(ws)
             # New connection generation FIRST, so the
             # previous connection's helper threads see it and retire.
             state.ws_generation += 1

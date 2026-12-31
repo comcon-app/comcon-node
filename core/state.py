@@ -15,6 +15,8 @@ import logging
 import os
 import queue
 import re
+import socket
+import struct
 import threading
 import time
 from typing import Optional
@@ -76,6 +78,7 @@ __all__ = [
     "TUNNEL_REQUEUE_TTL_S",
     # Foundational accessors
     "ws_send",
+    "close_ws",
     "is_connected",
     "note_uncaught_exception",
 ]
@@ -85,7 +88,7 @@ __all__ = [
 # Version + logger
 # ---------------------------------------------------------------------------
 
-COMCON_VERSION = "2.3.116"
+COMCON_VERSION = "2.3.117"
 
 diag = logging.getLogger("comcon_node")
 
@@ -478,7 +481,51 @@ def ws_send(payload: dict) -> bool:
     except Exception as exc:
         diag.warning("[Comcon] ws_send error (type=%s): %s",
                        payload.get("type", "?"), exc)
+        # A send that failed may have left half a frame on the wire: the next one would
+        # land inside it. Drop the socket; the loop connects again.
+        _drop_socket(ws)
         return False
+
+
+def _drop_socket(ws) -> None:
+    raw = getattr(getattr(ws, "sock", None), "sock", None)
+    if raw is None:
+        return
+    try:
+        raw.shutdown(socket.SHUT_RDWR)
+    except OSError as exc:
+        diag.debug("[Comcon] socket already gone: %s", exc)
+
+
+# How long close_ws may wait for a sender that is in the middle of a frame, and for its own close frame.
+_CLOSE_WAIT_S = 1.0
+
+
+def close_ws(ws) -> None:
+    """End the control connection from a thread that is not its reader.
+
+    ``ws.close()`` reads the socket and closes its descriptor here, while the reader sleeps
+    on that descriptor. The reader is then not woken and sleeps out its 10 s, and the next
+    connection waits for it. So: say goodbye (close code 1000), shut the socket down, which wakes the
+    reader, and leave the closing to the reader. Sends and the shutdown take the socket's own
+    lock (connection/tls_lock.py); nothing is read here.
+    """
+    core = getattr(ws, "sock", None)
+    raw = getattr(core, "sock", None)
+    if raw is None or not getattr(core, "connected", False):
+        ws.close()  # still connecting, or already gone: this only marks it closed
+        return
+    ws.keep_running = False
+    try:
+        # A sender stuck on a dead peer holds the frame lock: do not wait behind it for good.
+        if core.lock.acquire(timeout=_CLOSE_WAIT_S):
+            core.lock.release()
+            raw.settimeout(_CLOSE_WAIT_S)
+            core.send(struct.pack("!H", 1000), opcode=0x8)
+    except Exception as exc:
+        diag.debug("[Comcon] close frame not sent: %s", exc)
+    finally:
+        _drop_socket(ws)
 
 
 def enqueue_pending_http_response(payload: dict) -> None:

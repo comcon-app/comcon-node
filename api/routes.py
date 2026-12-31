@@ -551,7 +551,7 @@ async def _confirm_sign_in_for_this_worker(server_url: str, jwt: str, email: str
         old_ws = state.ws_instance
     if old_ws:
         try:
-            old_ws.close()
+            state.close_ws(old_ws)
         except Exception as exc:
             diag.debug("[Comcon] Could not close existing WS after sign-in -- will reconnect: %s", exc)
     # 2.3.115: the panel reads "connecting" from this moment, not the last sign-in's answer
@@ -1903,7 +1903,7 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
             old_ws = state.ws_instance
         if old_ws:
             try:
-                old_ws.close()
+                state.close_ws(old_ws)
             except Exception as exc:
                 diag.debug("[Comcon] Could not close existing WS during logout -- ignoring: %s", exc)
 
@@ -1912,7 +1912,7 @@ justify-content:center;height:100vh;margin:0;background:#111;color:#eee}}
         if not _saved:
             return _aio_web.json_response(
                 {"ok": False, "error": "Signed out here, but comcon_config.json could not be updated. "
-                                       "Close any program using the file and sign out again."}, status=500)
+                                       "Close any program using the file, restart ComfyUI and sign out again."}, status=500)
         return _aio_web.json_response({"ok": True})
 
     async def _handle_sync_token(request):

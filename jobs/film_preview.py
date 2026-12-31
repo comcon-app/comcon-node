@@ -70,7 +70,8 @@ def _transcode(src: Path, out_path: Path, cancelled) -> bool:
             ov = out.add_stream("libx264", rate=vs.average_rate)
             cc = ov.codec_context
             cc.width, cc.height, cc.pix_fmt = w, h, "yuv420p"
-            cc.options = {"crf": "30", "preset": "veryfast"}
+            # a key frame every 12 frames and none out of order: the app drags through this copy, and a seek decodes from one
+            cc.options = {"crf": "30", "preset": "veryfast", "g": "12", "bf": "0"}
             cc.thread_type = "FRAME"  # one slice per frame, as the join writes
             oa = resample = None
             if audio is not None:

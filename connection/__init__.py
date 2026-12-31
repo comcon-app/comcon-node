@@ -86,7 +86,7 @@ def _graceful_shutdown(*args):
             ws = state.ws_instance
         if ws:
             try:
-                ws.close()
+                state.close_ws(ws)
             except Exception as exc:
                 diag.debug("[Comcon] Error closing WS during graceful shutdown: %s", exc)
 

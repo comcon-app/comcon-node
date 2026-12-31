@@ -1,6 +1,14 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.117] - 2026-12-30
+### Fixed
+- After a sign-out that could not be saved, the message names the step that brings the Sign out button back: restart ComfyUI.
+- On Windows, the connection to Comcon no longer breaks when a large file arrives while the computer is sending previews.
+- Signing in again right after a sign-out connects at once while the server answers. It could wait up to 10 seconds for the old connection to end.
+- After a send that fails, the connection is opened again instead of carrying a damaged message.
+- The light copy of a large joined film drags smoothly on the app's timeline: it has a key frame every 12 frames. The copy is bigger, up to about 80% more for a short still film, and still far smaller than the film.
+
 ## [2.3.116] - 2026-12-29
 ### Fixed
 - A run whose result file was deleted meanwhile (ComfyUI answers an unchanged workflow with the earlier file) is no longer shown as done with a picture that can't be opened. It says "The file of this result was deleted. Run it again.", and running again makes the file again.
