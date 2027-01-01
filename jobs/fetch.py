@@ -199,12 +199,13 @@ def poll_post_result(
         node_total = parsed.get("node_total")
         node_label = parsed.get("node_label")
         node_only = step is None and total is None and node_index is not None
-        if step is None and total is None and not node_only and not parsed.get("error"):
+        alive = bool(parsed.get("alive"))  # nothing new to say, only that ComfyUI still holds the job
+        if step is None and total is None and not node_only and not alive and not parsed.get("error"):
             return
         # Task 5: cap the POST rate at ~2/sec/job. The final step always posts;
         # intermediate frames past the cap are dropped (the WS remains realtime).
         # A node-change frame (node-only) always posts.
-        if not _progress_post_allowed(str(job_id), step, total, node_change=node_only):
+        if not alive and not _progress_post_allowed(str(job_id), step, total, node_change=node_only):
             return
         progress_payload: dict = {
             "current_step": step,
@@ -223,7 +224,8 @@ def poll_post_result(
             progress_payload["node_index"] = node_index
             progress_payload["node_total"] = node_total
             progress_payload["node_label"] = node_label or ""
-        progress_body = json.dumps(progress_payload).encode("utf-8")
+        # an empty frame: every field the server has stays as it is
+        progress_body = json.dumps({} if alive else progress_payload).encode("utf-8")
 
         # VIS-031j: ship the progress POST on a daemon thread so the WS
         # message-handler loop in monitor_comfyui_ws() doesn't block on the

@@ -78,6 +78,7 @@ ROUTES: tuple[Route, ...] = (
     Route("GET", "/comcon/probe-result", Policy.TUNNEL, "_handle_probe_result"),
     Route("POST", "/comcon/open-comfy-tab", Policy.TUNNEL, "_handle_open_comfy_tab"),
     Route("GET", "/comcon/job-preview", Policy.TUNNEL, "_handle_job_preview"),
+    Route("GET", "/comcon/still", Policy.TUNNEL, "_handle_clip_still"),
     # --- the ComfyUI page (comcon_sync.js / comcon_panel.js) ---
     Route("GET", "/comcon/status", Policy.PAGE, "_handle_status"),
     # the ComfyUI tab's own extension (web/comcon_sync.js): page checks only, no session -- it must keep working

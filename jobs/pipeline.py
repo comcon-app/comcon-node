@@ -438,6 +438,12 @@ _MONITOR_DEFAULT_TIMEOUT_SECONDS: float = _monitor_default_timeout_seconds()
 # How often the monitor wakes to poll /history while the WS is silent (a
 # module constant so the in-loop history path is testable without a 5 s wait).
 _MONITOR_POLL_INTERVAL_SECONDS: float = 5
+# A render is not late while ComfyUI still holds it: past the limit above the monitor goes on as long as /queue
+# lists the job (asked every _ALIVE_EVERY, silence forgiven for _HELD_GRACE), up to _MAX. The same ask tells the
+# server the job is alive: it fails a job it hears nothing of for 5 to 30 minutes.
+_MONITOR_ALIVE_EVERY_SECONDS: float = 120
+_MONITOR_HELD_GRACE_SECONDS: float = 1800
+_MONITOR_MAX_SECONDS: float = 86400
 
 
 def monitor_comfyui_ws(
@@ -653,8 +659,45 @@ def monitor_comfyui_ws(
     def on_error(ws_obj, err):
         diag.warning("[Comcon-Monitor] WS error for job %s: %s", job_id, err)
 
+    # a closed line is not the end of a render; ComfyUI is then asked what became of it
+    line_lost = threading.Event()
+
     def on_close(ws_obj, *_):
-        finished.set()
+        line_lost.set()
+
+    def _comfy_holds() -> bool:
+        """This prompt is running or waiting in ComfyUI's queue."""
+        with urllib.request.urlopen(comfy_url("/queue", port), timeout=5) as qr:
+            queue = json.loads(qr.read().decode("utf-8"))
+        held = [*queue.get("queue_running", []), *queue.get("queue_pending", [])]
+        return any(len(item) > 1 and item[1] == prompt_id for item in held)
+
+    def _ask_after_lost_line(entry: Optional[dict]) -> bool:
+        """``entry``: this prompt's /history row, not completed, or None. True = it is over without a result."""
+        if entry is None:
+            absent.append(not _comfy_holds())
+            if absent[-2:] != [True, True]:  # twice: it can leave the queue a moment before it is in history
+                return False
+            if not output_filenames:  # a picture already captured is still sent
+                error_msg.append("ComfyUI no longer knows this job, so its result is lost. Run it again.")
+            return True
+        for kind, data in (entry.get("status") or {}).get("messages") or []:
+            if kind == "execution_interrupted":
+                interrupted.set()
+                return True
+            if kind == "execution_error":
+                on_message(None, json.dumps({"type": kind, "data": data}))
+                return True
+        if (entry.get("status") or {}).get("status_str") != "error":
+            return False
+        error_msg.append("ComfyUI could not finish this job.")
+        return True
+
+    absent: list = []
+
+    def _ask_history() -> dict:
+        with urllib.request.urlopen(comfy_url(f"/history/{prompt_id}", port), timeout=10) as hr:
+            return json.loads(hr.read().decode("utf-8"))
 
     try:
         import websocket as _wsc_mon
@@ -669,16 +712,35 @@ def monitor_comfyui_ws(
 
         poll_interval = _MONITOR_POLL_INTERVAL_SECONDS
         elapsed = 0
-        while not finished.is_set() and elapsed < timeout_seconds:
+        held_at: Optional[float] = None
+        next_alive = _MONITOR_ALIVE_EVERY_SECONDS
+        while not finished.is_set() and elapsed < _MONITOR_MAX_SECONDS and (
+                elapsed < timeout_seconds
+                or (held_at is not None and elapsed - held_at <= _MONITOR_HELD_GRACE_SECONDS)):
+            if not t.is_alive():
+                line_lost.set()
             finished.wait(timeout=poll_interval)
             elapsed += poll_interval
             if finished.is_set():
                 break
+            if elapsed >= next_alive:
+                next_alive = elapsed + _MONITOR_ALIVE_EVERY_SECONDS
+                try:
+                    if _comfy_holds():
+                        held_at = elapsed
+                        poll_post_result(server_url, worker_token, job_id, status="running",
+                                         result_json=json.dumps({"alive": True}))
+                except Exception as e:
+                    diag.debug("[Comcon-Monitor] Queue ask failed for job %s: %s", job_id, e)
             # Fallback: poll ComfyUI history
             try:
                 hist_url = comfy_url(f"/history/{prompt_id}", port)
                 with urllib.request.urlopen(hist_url, timeout=5) as hr:
                     hist = json.loads(hr.read().decode("utf-8"))
+                    if line_lost.is_set() and not (hist.get(prompt_id) or {}).get("status", {}).get("completed"):
+                        if _ask_after_lost_line(hist.get(prompt_id)):
+                            finished.set()
+                            break
                     if prompt_id in hist:
                         entry = hist[prompt_id]
                         status_info = entry.get("status", {})
@@ -702,6 +764,20 @@ def monitor_comfyui_ws(
             except Exception as e:
                 diag.debug("[Comcon-Monitor] History poll failed for job %s: %s", job_id, e)
 
+        if line_lost.is_set() and not finished.is_set() and not output_filenames and not error_msg:
+            error_msg.append("The connection to ComfyUI was lost and this job's result never came back. Run it again.")
+
+        if not finished.is_set() and not line_lost.is_set() and not error_msg:
+            # the wait ran out: without a finished row this job did not complete, whatever it saved on the way
+            try:
+                row = _ask_history().get(prompt_id) or {}
+            except Exception as e:
+                diag.debug("[Comcon-Monitor] Last history ask failed for job %s: %s", job_id, e)
+                row = {}
+            if not row.get("status", {}).get("completed"):
+                error_msg.append("Comcon stopped waiting for this job. If ComfyUI finishes it, "
+                                 "the file is on your computer.")
+
         try:
             ws.close()
         except Exception as e:
@@ -722,25 +798,23 @@ def monitor_comfyui_ws(
             if _hist_retry > 0:
                 time.sleep(2)
             try:
-                hist_url = comfy_url(f"/history/{prompt_id}", port)
-                with urllib.request.urlopen(hist_url, timeout=10) as hr:
-                    hist = json.loads(hr.read().decode("utf-8"))
-                    if prompt_id in hist:
-                        entry = hist[prompt_id]
-                        for desc in _output_files_from_history(entry.get("outputs", {}), loaded_files):
-                            output_filenames.append(desc["filename"])
-                            output_files.append(desc)
-                        if output_filenames:
-                            diag.info(
-                                "[Comcon-Monitor] Job %s: recovered %d filenames from history fallback (attempt %d)",
-                                job_id, len(output_filenames), _hist_retry + 1,
-                            )
-                            break
-                        else:
-                            diag.debug(
-                                "[Comcon-Monitor] Job %s: history poll attempt %d found no outputs yet",
-                                job_id, _hist_retry + 1,
-                            )
+                hist = _ask_history()
+                if prompt_id in hist:
+                    entry = hist[prompt_id]
+                    for desc in _output_files_from_history(entry.get("outputs", {}), loaded_files):
+                        output_filenames.append(desc["filename"])
+                        output_files.append(desc)
+                    if output_filenames:
+                        diag.info(
+                            "[Comcon-Monitor] Job %s: recovered %d filenames from history fallback (attempt %d)",
+                            job_id, len(output_filenames), _hist_retry + 1,
+                        )
+                        break
+                    else:
+                        diag.debug(
+                            "[Comcon-Monitor] Job %s: history poll attempt %d found no outputs yet",
+                            job_id, _hist_retry + 1,
+                        )
             except Exception as exc:
                 diag.debug("[Comcon-Monitor] Final history poll failed: %s", exc)
 

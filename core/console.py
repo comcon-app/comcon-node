@@ -56,7 +56,9 @@ LOG_BACKUPS = 3
 diag = logging.getLogger(PKG_LOGGER)
 _console = logging.getLogger(CONSOLE_LOGGER)
 
-_lock = threading.Lock()
+# re-entrant: configure_logging writes its buffered lines while it holds this, and a full disk sends that write
+# straight back here (_degrade_file_handler). A plain lock hung ComfyUI's start
+_lock = threading.RLock()
 _configured_names: set = set()
 _file_handler: Optional[logging.Handler] = None
 _log_path: Optional[str] = None

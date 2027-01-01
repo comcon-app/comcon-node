@@ -1,6 +1,19 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.119] - unreleased
+### Changed
+- Your computer compresses the list of its ComfyUI nodes and models before it sends it to Comcon. The upload is several times smaller, so it is far less likely to time out on a slow line.
+
+## [2.3.118] - unreleased
+### Added
+- The app can show a small picture of a video before the video has crossed your computer's upload. Your computer makes it when the app asks and writes nothing to disk.
+
+### Fixed
+- A render that takes more than 2 hours is no longer dropped. Comcon waits as long as ComfyUI is working on it, up to 24 hours, and a job waiting behind it is not failed for being quiet.
+- With the computer's disk full, ComfyUI starts. It hung while loading Comcon and never came up.
+- A job is no longer marked as failed when the line between Comcon and ComfyUI closes while it is still being made. Comcon asks ComfyUI what became of it and sends the result. If ComfyUI no longer knows the job, the job fails and says so.
+
 ## [2.3.117] - 2026-12-30
 ### Fixed
 - After a sign-out that could not be saved, the message names the step that brings the Sign out button back: restart ComfyUI.

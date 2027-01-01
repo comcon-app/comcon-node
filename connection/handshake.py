@@ -18,6 +18,7 @@ NODE-1 sub-commit 3 of 5: extracted from transport.py (lines ~106–301).
 
 from __future__ import annotations
 
+import gzip
 import json
 import threading
 import re
@@ -453,6 +454,30 @@ _last_sync_ok_at: float = 0.0
 # backend's registry fresh. Pinned by test_reconnect_cooldown_below_resync_floor.
 _RECONNECT_GET_COOLDOWN_S = 300.0
 
+#: Set once a server read the plain node list after refusing the gzip one.
+_plain_registry_only = False
+
+
+def _post_registry(url: str, payload: bytes, headers: dict) -> None:
+    """POST the node list gzip-compressed (about 5 MB uncompressed; the server inflates ``X-Compressed: gzip``).
+    A server that cannot read it answers 400/415/422 and gets the plain body."""
+    global _plain_registry_only
+
+    def send(data: bytes, extra: dict) -> None:
+        req = urllib.request.Request(url, data=data, headers={**headers, **extra}, method="POST")
+        with urllib.request.urlopen(req, timeout=15):
+            pass
+
+    if not _plain_registry_only:
+        try:
+            send(gzip.compress(payload, 6), {"X-Compressed": "gzip"})
+            return
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (400, 415, 422):
+                raise
+    send(payload, {})
+    _plain_registry_only = True
+
 # Absolute-path scrub regexes.
 # Windows: any string that starts with a drive letter + backslash (C:\, D:\, etc.)
 # Unix: any string that starts with /home/, /root/, or /Users/ (username-bearing roots)
@@ -636,13 +661,8 @@ def sync_object_info(
             cfg = load_config()
             sync_url = cfg.get("server_url", "").rstrip("/") + "/api/worker/sync-registry"
             _headers = worker_auth_headers(cfg.get("worker_token", ""), {"Content-Type": "application/json"})
-            req = urllib.request.Request(
-                sync_url, data=payload,
-                headers=_headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=15) as r:
-                diag.debug("[Comcon] Synced node registry: %d node types", len(oi))
+            _post_registry(sync_url, payload, _headers)
+            diag.debug("[Comcon] Synced node registry: %d node types", len(oi))
             _last_info_hash = info_hash
             _last_arch_digest = arch_digest
             _last_sync_ok_at = time.time()

@@ -1115,6 +1115,30 @@ def register_routes():
         return _aio_web.Response(body=image, content_type=mime,
                                  headers={"Cache-Control": "no-store"})
 
+    async def _handle_clip_still(request):
+        """GET /comcon/still?filename=&subfolder=&type=output|input|temp -- a small WEBP of a clip
+        (jobs/clip_still.py), with the film's own size in x-comcon-source-size. 404 no such film,
+        422 none could be made."""
+        from ..jobs import clip_still
+        kind = request.query.get("type") or "output"
+        film = None
+        if kind in ("output", "input", "temp"):
+            try:
+                import folder_paths
+                root = getattr(folder_paths, f"get_{kind}_directory")()
+                film = clip_still.find_clip(root, request.query.get("filename", ""),
+                                            request.query.get("subfolder", ""))
+            except Exception as exc:  # noqa: BLE001
+                diag.warning("[Comcon] still: no %s folder: %s", kind, exc)
+        if film is None:
+            return _aio_web.Response(status=404)
+        made = await asyncio.get_running_loop().run_in_executor(clip_still.POOL, clip_still.make_still, film)
+        if made is None:
+            return _aio_web.Response(status=422)
+        data, (width, height) = made
+        return _aio_web.Response(body=data, content_type="image/webp",
+                                 headers={"x-comcon-source-size": f"{width}x{height}"})
+
     async def _handle_tab_status(request):
         """GET /comcon/tab-status -- is a ComfyUI tab actively polling us?
 

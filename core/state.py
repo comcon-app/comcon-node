@@ -88,7 +88,7 @@ __all__ = [
 # Version + logger
 # ---------------------------------------------------------------------------
 
-COMCON_VERSION = "2.3.117"
+COMCON_VERSION = "2.3.119"
 
 diag = logging.getLogger("comcon_node")
 
@@ -346,6 +346,8 @@ NODE_TUNNEL_COMMAND_PATHS = (
     "/comcon/open-comfy-tab",
     # RUN-LATENCY G: the newest sampler preview of a running job (2.3.80).
     "/comcon/job-preview",
+    # a small picture of a clip, for the app's video tiles (2.3.118)
+    "/comcon/still",
 )
 
 # Tunnel-origin proof. Relayed /comcon/* commands
