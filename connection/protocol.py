@@ -254,6 +254,8 @@ VIDEO_JOIN_FIELDS = {
     "output_name": {"type": "str", "required": True},
     # 2.3.113: one sound file over the whole film, or absent/None. See VIDEO_JOIN_TRACK_FIELDS.
     "soundtrack": {"type": "dict|None", "required": False},
+    # 2.3.121: every clip's sound brought to one level; sent only when asked for.
+    "even_loudness": {"type": "bool", "required": False},
 }
 # soundtrack: the file (already in this PC's ComfyUI folders), the two volumes in
 # percent and the fade in and out of the track in seconds (0 = a plain cut).
@@ -274,6 +276,8 @@ VIDEO_JOIN_CLIP_FIELDS = {
     "type": {"type": "str", "required": True},
     "start_s": {"type": "float|None", "required": True},
     "end_s": {"type": "float|None", "required": True},
+    # 2.3.121: how this clip comes in, when not as the whole join does.
+    "between": {"type": "str", "required": False},
 }
 VIDEO_JOIN_PROGRESS_FIELDS = {
     "type": {"type": "str", "required": True},

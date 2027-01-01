@@ -57,15 +57,24 @@ _REPLACE_RETRY_DELAY_S = 0.25
 _REPLACE_RETRY_SLEEP = time.sleep
 
 
-def _replace_with_retry(tmp: str, filepath: str) -> None:
+def _while_refused(op):
+    """``op()``, tried again while Windows refuses it because another handle or a swap holds the file."""
     for attempt in range(_REPLACE_RETRIES):
         try:
-            os.replace(tmp, filepath)
-            return
+            return op()
         except PermissionError:
             if attempt == _REPLACE_RETRIES - 1:
                 raise
             _REPLACE_RETRY_SLEEP(_REPLACE_RETRY_DELAY_S)
+
+
+def _replace_with_retry(tmp: str, filepath: str) -> None:
+    _while_refused(lambda: os.replace(tmp, filepath))
+
+
+def _read_bytes(filepath: str) -> bytes:
+    with open(filepath, "rb") as f:
+        return f.read()
 
 
 def _inject_png_text_chunk(filepath: str, metadata: dict) -> None:
@@ -79,8 +88,8 @@ def _inject_png_text_chunks(filepath: str, chunks: dict) -> None:
     ``chunks`` is a dict of {keyword: text_value}. Each key becomes a separate tEXt
     chunk. Chunks exceeding 64 KB are silently skipped per-chunk (not per-call).
     """
-    with open(filepath, "rb") as f:
-        png_data = f.read()
+    # the read is refused too while another writer is swapping the file (Windows)
+    png_data = _while_refused(lambda: _read_bytes(filepath))
     # NODE-2376: only ever patch a real PNG. The injector used to rewrite
     # whatever it read, so a read that landed while another writer had just
     # truncated the file (two runs of one job after a reconnect) wrote the

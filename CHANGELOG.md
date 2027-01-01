@@ -1,6 +1,14 @@
 # Changelog
 All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.121] - unreleased
+### Added
+- Joining videos: each meeting point can have its own transition (cut, crossfade or fade through black), and an "even loudness" choice brings the clips' sound to one level.
+
+## [2.3.120] - unreleased
+### Fixed
+- After a send that fails part way, nothing else is written on that connection, not even by a send that was already waiting.
+
 ## [2.3.119] - unreleased
 ### Changed
 - Your computer compresses the list of its ComfyUI nodes and models before it sends it to Comcon. The upload is several times smaller, so it is far less likely to time out on a slow line.

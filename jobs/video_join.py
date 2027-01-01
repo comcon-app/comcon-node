@@ -35,6 +35,12 @@ LAST_FRAME_TIMEOUT_S = 60.0
 CROSSFADE_S = 0.5
 FADE_BLACK_S = 0.25                  # each side of the seam: 0.5 s through black
 SAMPLE_RATE = 44100
+_BETWEEN = ("cut", "crossfade", "fade_black")
+# even loudness (2.3.121): every clip's sounding parts are brought to one level
+EVEN_LEVEL_DB = -19.0                # about -16 LUFS for speech, the usual level for web video
+EVEN_MAX_GAIN_DB = 12.0              # never turn a clip up or down by more
+EVEN_SILENT_DB = -45.0               # a clip quieter than this is silence: left as it is
+_LIMIT_FROM = 0.8                    # peaks above this are bent, never clipped
 # quality -> (x264 crf, preset) for the RE-ENCODE path. "original" first tries a
 # stream copy (no decode) when the clips match and the seam is a plain cut.
 _QUALITY = {"original": (18, "veryfast"), "high": (14, "medium"), "smaller": (28, "medium")}
@@ -242,25 +248,73 @@ def _clip_audio_iter(path, start_s, end_s, seconds, skip_s, cancel, deadline) ->
     yield from _zeros(max(0, todo - sent))
 
 
+def _seam(clips, i, between) -> str:
+    """How clip ``i`` comes in: its own "between" (2.3.121), else the whole join's."""
+    return clips[i].get("between") or between
+
+
+def _even_gain(cl, cancel, deadline) -> float:
+    """What brings this clip's sounding parts to EVEN_LEVEL_DB; 1 for a clip that is silence."""
+    import numpy as np
+    size = SAMPLE_RATE * 2 // 5
+    powers, held = [], np.zeros((2, 0), np.float32)
+    for blk in _clip_audio_iter(cl["path"], cl["start_s"], cl["end_s"], cl["seconds"], 0.0, cancel, deadline):
+        held = np.concatenate([held, blk], axis=1)
+        while held.shape[1] >= size:
+            powers.append(float(np.mean(np.square(held[:, :size], dtype=np.float64))))
+            held = held[:, size:]
+    if held.shape[1]:
+        powers.append(float(np.mean(np.square(held, dtype=np.float64))))
+    loud = [p for p in powers if p > 10 ** (EVEN_SILENT_DB / 10)]
+    if not loud:
+        return 1.0
+    gate = 0.1 * sum(loud) / len(loud)   # the pauses between words do not count
+    loud = [p for p in loud if p >= gate]
+    level = 10 * np.log10(sum(loud) / len(loud))
+    gain_db = max(-EVEN_MAX_GAIN_DB, min(EVEN_MAX_GAIN_DB, EVEN_LEVEL_DB - level))
+    return float(10 ** (gain_db / 20))
+
+
+def _leveled(blocks, gain) -> Iterator["numpy.ndarray"]:  # noqa: F821
+    """The blocks at ``gain``, peaks bent under full scale; None = as they are."""
+    if gain is None:
+        yield from blocks
+        return
+    import numpy as np
+    room = 0.99 - _LIMIT_FROM
+    for blk in blocks:
+        out = blk * gain
+        over = np.abs(out) > _LIMIT_FROM
+        if over.any():
+            out = np.where(over, np.sign(out) * (_LIMIT_FROM + room * np.tanh((np.abs(out) - _LIMIT_FROM) / room)), out)
+        yield out.astype(np.float32)
+
+
 def _audio_blocks(clips, fps, between, skip, cancel, deadline) -> Iterator["numpy.ndarray"]:  # noqa: F821
     """The joined audio as blocks, following the same seams as the video. Only
     the last seam-length of samples is held back, never the whole track."""
     import numpy as np
-    T = int(round((CROSSFADE_S if between == "crossfade" else FADE_BLACK_S) * SAMPLE_RATE))
+    def length(kind):
+        return int(round((CROSSFADE_S if kind == "crossfade" else FADE_BLACK_S) * SAMPLE_RATE))
+
     hold = np.zeros((2, 0), np.float32)
     last = len(clips) - 1
     for i, cl in enumerate(clips):
         skip_s = (1.0 / fps) if (i > 0 and skip) else 0.0
-        it = _clip_audio_iter(cl["path"], cl["start_s"], cl["end_s"], cl["seconds"], skip_s, cancel, deadline)
-        keep = T if (i < last and between != "cut") else 0
+        it = _leveled(_clip_audio_iter(cl["path"], cl["start_s"], cl["end_s"], cl["seconds"], skip_s, cancel,
+                                       deadline), cl.get("gain"))
+        after = _seam(clips, i + 1, between) if i < last else "cut"
+        keep = length(after) if after != "cut" else 0
+        seam = _seam(clips, i, between) if i > 0 else "cut"
+        T = length(seam)
         buf = np.zeros((2, 0), np.float32)
-        if i > 0 and between in ("crossfade", "fade_black"):
+        if i > 0 and seam in ("crossfade", "fade_black"):
             head = np.zeros((2, 0), np.float32)
             for blk in it:                    # the first seam-length of this clip
                 head = np.concatenate([head, blk], axis=1)
                 if head.shape[1] >= T:
                     break
-            if between == "crossfade":
+            if seam == "crossfade":
                 m = min(hold.shape[1], head.shape[1])
                 if hold.shape[1] > m:
                     yield hold[:, :hold.shape[1] - m]
@@ -400,14 +454,19 @@ def _add_audio_stream(out):
 def _timeline(clips, fps, size, between, skip, cancel, deadline):
     """Yield the joined RGB frames, streaming; only the seam tail is buffered."""
     import numpy as np
-    T = max(1, round(CROSSFADE_S * fps)) if between == "crossfade" else (
-        max(1, round(FADE_BLACK_S * fps)) if between == "fade_black" else 0)
+    def length(kind):
+        if kind == "cut":
+            return 0
+        return max(1, round((CROSSFADE_S if kind == "crossfade" else FADE_BLACK_S) * fps))
+
     tail: list = []
     for i, cl in enumerate(clips):
         it = _clip_frames(cl["path"], cl["start_s"], cl["end_s"], fps, size, cancel, deadline)
         if i > 0 and skip:
             next(it, None)
-        if i > 0 and between == "crossfade":
+        seam = _seam(clips, i, between) if i > 0 else "cut"
+        T = length(seam)
+        if seam == "crossfade":
             head = [f for _, f in zip(range(len(tail)), it)]
             m = min(len(tail), len(head))
             for j in range(m):
@@ -415,14 +474,14 @@ def _timeline(clips, fps, size, between, skip, cancel, deadline):
                 yield (tail[j].astype(np.float32) * (1 - a) + head[j].astype(np.float32) * a).astype(np.uint8)
             for f in tail[m:]:
                 yield f
-        elif i > 0 and between == "fade_black":
+        elif seam == "fade_black":
             for j, f in enumerate(tail):
                 yield (f.astype(np.float32) * ((len(tail) - 1 - j) / len(tail))).astype(np.uint8)
             head = [f for _, f in zip(range(T), it)]
             for j, f in enumerate(head):
                 yield (f.astype(np.float32) * (j / T)).astype(np.uint8)
         buf: deque = deque()
-        keep = T if (i < len(clips) - 1 and between != "cut") else 0
+        keep = length(_seam(clips, i + 1, between)) if i < len(clips) - 1 else 0
         for f in it:
             buf.append(f)
             if len(buf) > keep:
@@ -762,7 +821,7 @@ def _run_join(data: dict, send, cancel: threading.Event) -> Optional[dict]:
                      "percent": int(max(0, min(100, pct)))})
 
     progress("fetch", 0)
-    between = _pick(data.get("between"), ("cut", "crossfade", "fade_black"), "cut")
+    between = _pick(data.get("between"), _BETWEEN, "cut")
     sound = _pick(data.get("sound"), ("keep", "none"), "keep")
     quality = _pick(data.get("quality"), tuple(_QUALITY), "original")
     skip = bool(data.get("skip_repeated_frame"))
@@ -782,7 +841,8 @@ def _run_join(data: dict, send, cancel: threading.Event) -> Optional[dict]:
         fps, w, h, sec = _probe(path, s, en)
         if cancel.is_set():
             raise _JoinError("cancelled")
-        clips.append({"path": path, "start_s": s, "end_s": en, "fps": fps, "w": w, "h": h, "seconds": sec})
+        clips.append({"path": path, "start_s": s, "end_s": en, "fps": fps, "w": w, "h": h, "seconds": sec,
+                      "between": _pick(e.get("between"), _BETWEEN, None) if clips else None})
     if sum(c["seconds"] for c in clips) > MAX_TOTAL_S:
         raise _JoinError("too_long")
     track = _track_of(data)
@@ -794,10 +854,16 @@ def _run_join(data: dict, send, cancel: threading.Event) -> Optional[dict]:
         if cancel.is_set():
             raise _JoinError("cancelled")
         progress("fetch", 0)
+    even = bool(data.get("even_loudness")) and sound == "keep"
     try:
         try:
             info = None
-            if quality == "original" and between == "cut" and not skip:
+            if even:  # under the lock: it decodes every clip's sound
+                for cl in clips:
+                    cl["gain"] = _even_gain(cl, cancel, deadline)
+                    progress("fetch", 0)
+            cuts = all(_seam(clips, i, between) == "cut" for i in range(1, len(clips)))
+            if quality == "original" and cuts and not skip and not even:
                 try:
                     plan, has_a = _copy_plan(clips)
                     info = _copy_join(clips, plan, has_a and sound == "keep" and track is None, part,

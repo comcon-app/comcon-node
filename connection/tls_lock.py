@@ -53,7 +53,13 @@ class LockedTLSSocket:
                 raise ConnectionAbortedError("the connection was closed")
             return self._sock.send(data)
 
-        return self._call(write, selectors.EVENT_WRITE)
+        try:
+            return self._call(write, selectors.EVENT_WRITE)
+        except OSError:
+            # Half a frame may be on the wire. End it here, while the library still holds its frame lock:
+            # the next writer (a sender in line, the reader's pong) would land inside it.
+            self._ended = True
+            raise
 
     def shutdown(self, how):
         with self._lock:
